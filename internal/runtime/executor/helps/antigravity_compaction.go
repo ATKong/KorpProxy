@@ -6,23 +6,25 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
 	"time"
 
 	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
 )
 
 const (
-	antigravityCompactionCapsulePrefix = "cpa-ag-compact-v1:"
-	antigravityCompactionItemIDPrefix  = "cmp_ag_compact_"
-	fixedCompactionKeySecret           = "CLIProxyAPI"
+	antigravityCompactionCapsulePrefix    = "cpa-ag-compact-v1:"
+	antigravityCompactionItemIDPrefix     = "cmp_ag_compact_"
+	antigravityCompactionResponseIDPrefix = "resp_ag_compact_"
+	fixedCompactionKeySecret              = "CLIProxyAPI"
 )
 
 type antigravityCompactionCapsuleData struct {
@@ -34,6 +36,32 @@ type antigravityCompactionCapsuleData struct {
 // RecognizedAntigravityCompactionCapsule reports whether encrypted content uses the CPA capsule prefix.
 func RecognizedAntigravityCompactionCapsule(encryptedContent string) bool {
 	return strings.HasPrefix(strings.TrimSpace(encryptedContent), antigravityCompactionCapsulePrefix)
+}
+
+// RecognizedResponsesCompactionResponseID reports whether responseID is a locally synthesized CPA compaction response ID.
+func RecognizedResponsesCompactionResponseID(responseID string) bool {
+	return strings.HasPrefix(strings.TrimSpace(responseID), antigravityCompactionResponseIDPrefix)
+}
+
+// HasResponsesCompactionConversationInput reports whether payload carries at least one
+// non-control conversation item in input for local summary compaction.
+func HasResponsesCompactionConversationInput(payload []byte) bool {
+	input := ojson.GetBytesNoCopy(payload, "input")
+	if input.Type == ojson.String {
+		return strings.TrimSpace(input.String()) != ""
+	}
+	if !input.IsArray() {
+		return false
+	}
+	for _, item := range input.Array() {
+		switch strings.TrimSpace(item.Get("type").String()) {
+		case "compaction_trigger", "additional_tools", "configuration_update":
+			continue
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 func isRecognizedCPACompactionItem(item ojson.Result) bool {
@@ -210,6 +238,29 @@ func PrepareAntigravityCompactionSummaryPayload(payload []byte, modelName string
 	return doc.Bytes()
 }
 
+// PrepareAntigravityPublicCompactionSummaryPayload excludes private reasoning
+// items from the transcript used to generate portable summary text.
+func PrepareAntigravityPublicCompactionSummaryPayload(payload []byte, modelName string) []byte {
+	doc := ojson.NewDoc(payload)
+	input := doc.Get("input")
+	if input.IsArray() {
+		items := input.Array()
+		retained := make([]string, 0, len(items))
+		for _, item := range items {
+			switch strings.TrimSpace(item.Get("type").String()) {
+			case "reasoning", "compaction":
+				continue
+			}
+			retained = append(retained, item.Raw)
+		}
+		if len(retained) != len(items) {
+			_ = doc.SetRaw("input", "["+strings.Join(retained, ",")+"]")
+		}
+	}
+	PrepareAntigravityCompactionSummaryPayloadDoc(doc, modelName)
+	return doc.Bytes()
+}
+
 // PrepareAntigravityCompactionSummaryPayloadDoc prepares doc in place for non-stream Antigravity summary generation.
 func PrepareAntigravityCompactionSummaryPayloadDoc(doc *ojson.Doc, modelName string) {
 	if doc == nil || doc.Len() == 0 {
@@ -222,8 +273,8 @@ func PrepareAntigravityCompactionSummaryPayloadDoc(doc *ojson.Doc, modelName str
 	if input.IsArray() {
 		var filtered []string
 		for _, item := range input.Array() {
-			itemType := item.Get("type").String()
-			if itemType == "compaction_trigger" || itemType == "additional_tools" {
+			switch strings.TrimSpace(item.Get("type").String()) {
+			case "compaction_trigger", "additional_tools", "configuration_update":
 				continue
 			}
 			filtered = append(filtered, item.Raw)
@@ -242,6 +293,8 @@ func PrepareAntigravityCompactionSummaryPayloadDoc(doc *ojson.Doc, modelName str
 
 	// Remove fields not needed or incompatible with summary generation
 	for _, field := range []string{
+		"type",
+		"event_id",
 		"stream",
 		"tools",
 		"tool_choice",
@@ -250,6 +303,7 @@ func PrepareAntigravityCompactionSummaryPayloadDoc(doc *ojson.Doc, modelName str
 		"additional_tools",
 		"truncation",
 		"metadata",
+		"text",
 	} {
 		_ = util.DeleteJSONDocIfExists(doc, field)
 	}
@@ -527,8 +581,8 @@ func ExtractAntigravitySummaryText(respPayload []byte) (string, error) {
 // BuildAntigravityCompactionStreamChunks creates SSE frames for compaction stream response.
 func BuildAntigravityCompactionStreamChunks(modelName, capsule string, inputTokens, outputTokens, totalTokens int) [][]byte {
 	now := time.Now().Unix()
-	responseID := fmt.Sprintf("resp_ag_compact_%d", time.Now().UnixNano())
-	itemID := fmt.Sprintf("cmp_ag_compact_%d", time.Now().UnixNano())
+	responseID := antigravityCompactionResponseIDPrefix + uuid.NewString()
+	itemID := antigravityCompactionItemIDPrefix + uuid.NewString()
 
 	itemInProgressDoc := ojson.NewDocString(`{"type":"compaction","status":"in_progress"}`)
 	_ = itemInProgressDoc.Set("id", itemID)
@@ -596,8 +650,8 @@ func BuildAntigravityCompactionStreamChunks(modelName, capsule string, inputToke
 // BuildAntigravityCompactionResponse creates JSON response for non-stream response.compaction.
 func BuildAntigravityCompactionResponse(modelName, capsule string, inputTokens, outputTokens, totalTokens int) []byte {
 	now := time.Now().Unix()
-	responseID := fmt.Sprintf("resp_ag_compact_%d", time.Now().UnixNano())
-	itemID := fmt.Sprintf("cmp_ag_compact_%d", time.Now().UnixNano())
+	responseID := antigravityCompactionResponseIDPrefix + uuid.NewString()
+	itemID := antigravityCompactionItemIDPrefix + uuid.NewString()
 
 	itemDoc := ojson.NewDocString(`{"type":"compaction","status":"completed"}`)
 	_ = itemDoc.Set("id", itemID)
