@@ -2,17 +2,20 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
@@ -81,6 +84,9 @@ func (m *Manager) StartAutoRefresh(parent context.Context, interval time.Duratio
 // StopAutoRefresh cancels the background refresh loop, if running.
 // It also stops the selector if it implements StoppableSelector.
 func (m *Manager) StopAutoRefresh() {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
 	cancel := m.refreshCancel
 	m.refreshCancel = nil
@@ -93,6 +99,39 @@ func (m *Manager) StopAutoRefresh() {
 	sel := m.Selector()
 	if stoppable, ok := sel.(StoppableSelector); ok && stoppable != nil {
 		stoppable.Stop()
+	}
+}
+
+// StopAutoRefreshContext cancels the background refresh loop and waits, within ctx,
+// for in-flight auto-refresh workers to finish persisting refreshed credentials.
+func (m *Manager) StopAutoRefreshContext(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.StopAutoRefresh()
+
+	m.mu.Lock()
+	if m.autoRefreshInFlight == 0 {
+		m.mu.Unlock()
+		return nil
+	}
+	idleCh := m.autoRefreshIdleCh
+	m.mu.Unlock()
+
+	select {
+	case <-idleCh:
+		return nil
+	default:
+	}
+
+	select {
+	case <-idleCh:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("stop auth auto-refresh: %w", ctx.Err())
 	}
 }
 
@@ -140,7 +179,7 @@ func (m *Manager) codexAutoRefreshUnavailable(a *Auth, now time.Time) bool {
 }
 
 func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
-	if a == nil || m.codexAutoRefreshUnavailable(a, now) {
+	if a == nil || m.codexAutoRefreshUnavailable(a, now) || m.shouldSkipAntigravityTOSRefresh(a) {
 		return false
 	}
 	if hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) {
@@ -369,7 +408,7 @@ func lookupMetadataTime(meta map[string]any, keys ...string) (time.Time, bool) {
 func (m *Manager) markRefreshPending(loop *authAutoRefreshLoop, id string, registrationEpoch uint64, now time.Time) *authRefreshJob {
 	m.mu.Lock()
 	auth := m.auths[id]
-	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) {
+	if auth == nil || auth.RegistrationEpoch != registrationEpoch || hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || m.shouldSkipAntigravityTOSRefresh(auth) {
 		m.mu.Unlock()
 		return nil
 	}
@@ -396,6 +435,46 @@ func (m *Manager) markRefreshPending(loop *authAutoRefreshLoop, id string, regis
 	return job
 }
 
+type autoRefreshPersistDoneKey struct{}
+
+func withAutoRefreshPersistDone(ctx context.Context, fn func()) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, autoRefreshPersistDoneKey{}, fn)
+}
+
+func detachAutoRefreshPersistDone(ctx context.Context) (context.Context, func()) {
+	if ctx == nil {
+		return context.Background(), nil
+	}
+	fn, _ := ctx.Value(autoRefreshPersistDoneKey{}).(func())
+	if fn == nil {
+		return ctx, nil
+	}
+	return context.WithValue(ctx, autoRefreshPersistDoneKey{}, (func())(nil)), fn
+}
+
+type backgroundRefreshContextKey struct{}
+
+func withBackgroundRefresh(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, backgroundRefreshContextKey{}, true)
+}
+
+func isBackgroundRefreshContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(backgroundRefreshContextKey{}).(bool)
+	return v
+}
+
 func (m *Manager) beginRefreshJob(ctx context.Context, job *authRefreshJob) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -403,8 +482,47 @@ func (m *Manager) beginRefreshJob(ctx context.Context, job *authRefreshJob) bool
 	if ctx.Err() != nil || m.refreshJobs[job.id] != job || auth == nil || auth.RegistrationEpoch != job.registrationEpoch {
 		return false
 	}
+	if m.shouldSkipAntigravityTOSRefresh(auth) {
+		return false
+	}
 	job.running = true
 	return true
+}
+
+func (m *Manager) beginAutoRefreshJob(ctx context.Context, job *authRefreshJob) (func(), bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	auth := m.auths[job.id]
+	if ctx.Err() != nil || m.refreshJobs[job.id] != job || auth == nil || auth.RegistrationEpoch != job.registrationEpoch {
+		return nil, false
+	}
+	if m.shouldSkipAntigravityTOSRefresh(auth) {
+		return nil, false
+	}
+	job.running = true
+	m.autoRefreshInFlight++
+	if m.autoRefreshIdleCh == nil {
+		m.autoRefreshIdleCh = make(chan struct{})
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			m.finishAutoRefreshInFlight()
+		})
+	}
+	return release, true
+}
+
+func (m *Manager) finishAutoRefreshInFlight() {
+	m.mu.Lock()
+	if m.autoRefreshInFlight > 0 {
+		m.autoRefreshInFlight--
+	}
+	if m.autoRefreshInFlight == 0 && m.autoRefreshIdleCh != nil {
+		close(m.autoRefreshIdleCh)
+		m.autoRefreshIdleCh = nil
+	}
+	m.mu.Unlock()
 }
 
 func (m *Manager) finishRefreshJob(job *authRefreshJob, retryAt time.Time, queuedOnly bool) {
@@ -426,7 +544,44 @@ func (m *Manager) finishRefreshJob(job *authRefreshJob, retryAt time.Time, queue
 }
 
 type authRefreshLock struct {
-	mu sync.Mutex
+	gate    chan struct{}
+	waiters atomic.Int32
+}
+
+// lockRefreshContext acquires the per-credential refresh lock while honoring ctx cancellation
+// whenever lock acquisition would block behind another holder.
+func (m *Manager) lockRefreshContext(ctx context.Context, id string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lockValue, _ := m.refreshLocks.LoadOrStore(id, &authRefreshLock{gate: make(chan struct{}, 1)})
+	lock, ok := lockValue.(*authRefreshLock)
+	if !ok || lock == nil || lock.gate == nil {
+		lock = &authRefreshLock{gate: make(chan struct{}, 1)}
+		m.refreshLocks.Store(id, lock)
+	}
+	select {
+	case lock.gate <- struct{}{}:
+	default:
+		lock.waiters.Add(1)
+		select {
+		case lock.gate <- struct{}{}:
+			lock.waiters.Add(-1)
+			if errCtx := ctx.Err(); errCtx != nil {
+				<-lock.gate
+				return nil, errCtx
+			}
+		case <-ctx.Done():
+			lock.waiters.Add(-1)
+			return nil, ctx.Err()
+		}
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			<-lock.gate
+		})
+	}, nil
 }
 
 func authOuterAccessToken(auth *Auth) string {
@@ -998,7 +1153,17 @@ func applyDevinQuotaRestoration(auth, existing *Auth, now time.Time) bool {
 	if hasUnauthorizedAuthFailure(existing) {
 		return false
 	}
+	releaseCredentialQuota(auth, existing, now, true)
+	return true
+}
 
+// releaseCredentialQuota clears an auth-level credential_quota cooldown on auth.
+// Model states wrapped by credential_quota propagation have their independent
+// shadow cooldown reinstated (if still live) or are reset, while an independent
+// auth-level force cooldown recorded on existing is preserved. When
+// includeLegacyUnwrappedQuota is true, unwrapped "quota" model states are also
+// cleared (used by legacy Devin quota restoration).
+func releaseCredentialQuota(auth, existing *Auth, now time.Time, includeLegacyUnwrappedQuota bool) {
 	applyCooldownFields(&auth.Quota, QuotaState{})
 	for _, state := range auth.ModelStates {
 		if state == nil {
@@ -1006,14 +1171,13 @@ func applyDevinQuotaRestoration(auth, existing *Auth, now time.Time) bool {
 		}
 		reason := strings.TrimSpace(state.Quota.Reason)
 		wrapped := state.credentialQuotaPropagated || reason == "credential_quota"
-		if !state.Quota.Exceeded || (reason != "quota" && !wrapped) {
+		if !state.Quota.Exceeded || (!wrapped && (!includeLegacyUnwrappedQuota || reason != "quota")) {
 			continue
 		}
 		// A wrapped sibling carries its independent layer in the shadow.
 		// Reinstate that exact block (if still live) instead of erasing it;
-		// the reporting model ("quota" unwrapped) and pure propagation
-		// targets (no shadow) fully release. Deadline or status heuristics
-		// cannot recover this provenance reliably.
+		// pure propagation targets (no shadow) fully release. Deadline or
+		// status heuristics cannot recover this provenance reliably.
 		if shadow := state.credentialQuotaShadow; shadow != nil && isModelStateActiveCooldown(shadow, now) {
 			*state = *shadow.cloneShallow()
 			state.UpdatedAt = now
@@ -1021,15 +1185,41 @@ func applyDevinQuotaRestoration(auth, existing *Auth, now time.Time) bool {
 		}
 		resetModelState(state, now)
 	}
-	auth.Status = StatusActive
-	auth.StatusMessage = ""
-	auth.LastError = nil
-	auth.Unavailable = false
-	auth.NextRetryAfter = time.Time{}
+	independentForce := effectiveAuthForceUntil(existing)
+	auth.credQuotaForceUntil = time.Time{}
+	auth.forceCooldownSeeded = true
+	if independentForce.After(now) {
+		auth.forceCooldownUntil = independentForce
+		auth.Unavailable = true
+		auth.NextRetryAfter = independentForce
+		auth.Status = StatusError
+		if isForceCooldownError(existing.LastError) {
+			auth.LastError = cloneError(existing.LastError)
+			auth.StatusMessage = existing.StatusMessage
+		} else {
+			auth.LastError = nil
+			auth.StatusMessage = ErrorCodeForceCooldown
+		}
+	} else {
+		auth.forceCooldownUntil = time.Time{}
+		auth.Status = StatusActive
+		auth.StatusMessage = ""
+		auth.LastError = nil
+		auth.Unavailable = false
+		auth.NextRetryAfter = time.Time{}
+	}
 	if len(auth.ModelStates) > 0 {
 		updateAggregatedAvailability(auth, now)
+		if auth.Unavailable && auth.Status == StatusActive {
+			auth.Status = StatusError
+		}
+	} else if auth.credentialRetryAfter.After(now) {
+		auth.Unavailable = true
+		if auth.NextRetryAfter.Before(auth.credentialRetryAfter) {
+			auth.NextRetryAfter = auth.credentialRetryAfter
+		}
+		auth.Status = StatusError
 	}
-	return true
 }
 
 // isDevinQuotaExhaustionMessage reports whether text is Devin's explicit
@@ -1070,6 +1260,22 @@ func devinRemainingPercent(raw string) (int64, bool) {
 	return value, true
 }
 
+func isUnauthorizedModelState(state *ModelState) bool {
+	if state == nil {
+		return false
+	}
+	if state.LastError != nil {
+		if state.LastError.StatusCode() == http.StatusUnauthorized ||
+			strings.EqualFold(state.LastError.Code, "unauthorized") ||
+			isUnauthorizedError(state.LastError) ||
+			isInvalidGrantResultError(state.LastError) {
+			return true
+		}
+	}
+	return strings.Contains(strings.ToLower(state.StatusMessage), "unauthorized") ||
+		isInvalidGrantErrorMessage(state.StatusMessage)
+}
+
 func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 	if auth == nil || len(auth.ModelStates) == 0 {
 		return nil
@@ -1080,23 +1286,108 @@ func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 		if state == nil {
 			continue
 		}
-		isUnauth := false
-		if state.LastError != nil {
-			if state.LastError.StatusCode() == http.StatusUnauthorized || strings.EqualFold(state.LastError.Code, "unauthorized") || isUnauthorizedError(state.LastError) || isInvalidGrantResultError(state.LastError) {
-				isUnauth = true
-			}
-		}
-		if !isUnauth && (strings.Contains(strings.ToLower(state.StatusMessage), "unauthorized") || isInvalidGrantErrorMessage(state.StatusMessage)) {
-			isUnauth = true
-		}
-		if !isUnauth {
+		isUnauth := isUnauthorizedModelState(state)
+		shadowUnauth := state.credentialQuotaShadow != nil && isUnauthorizedModelState(state.credentialQuotaShadow)
+		if !isUnauth && !shadowUnauth {
 			continue
 		}
 		anyChanged = true
+		if (state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota") &&
+			(!state.Quota.Exceeded || (!state.Quota.NextRecoverAt.IsZero() && !state.Quota.NextRecoverAt.After(now))) {
+			if shadow := state.credentialQuotaShadow; shadow != nil && isModelStateActiveCooldown(shadow, now) {
+				*state = *shadow.cloneShallow()
+				state.UpdatedAt = now
+				isUnauth = isUnauthorizedModelState(state)
+				shadowUnauth = false
+				if !isUnauth {
+					continue
+				}
+			}
+		}
 		if state.Quota.Exceeded && (state.Quota.NextRecoverAt.IsZero() || state.Quota.NextRecoverAt.After(now)) {
+			if shadowUnauth {
+				shadow := state.credentialQuotaShadow
+				shadowHasQuota := shadow.Quota.Exceeded && shadow.Quota.NextRecoverAt.After(now)
+				shadowHasForce := shadow.forceCooldownUntil.After(now)
+				if shadowHasQuota || shadowHasForce {
+					shadow.LastError = nil
+					if strings.Contains(strings.ToLower(shadow.StatusMessage), "unauthorized") || isInvalidGrantErrorMessage(shadow.StatusMessage) {
+						if shadowHasQuota {
+							shadow.StatusMessage = shadow.Quota.Reason
+						} else {
+							shadow.StatusMessage = ErrorCodeForceCooldown
+						}
+					}
+					shadowNext := time.Time{}
+					if shadowHasQuota && shadow.Quota.NextRecoverAt.After(shadowNext) {
+						shadowNext = shadow.Quota.NextRecoverAt
+					}
+					if shadowHasForce && shadow.forceCooldownUntil.After(shadowNext) {
+						shadowNext = shadow.forceCooldownUntil
+					}
+					if shadowHasForce && !shadow.quotaForceCooldownUntil.Equal(shadow.forceCooldownUntil) {
+						shadow.nonQuotaCooldownUntil = shadow.forceCooldownUntil
+						shadow.nonCapacityCooldownUntil = shadow.forceCooldownUntil
+					} else {
+						shadow.nonQuotaCooldownUntil = time.Time{}
+						shadow.nonCapacityCooldownUntil = time.Time{}
+					}
+					shadow.NextRetryAfter = shadowNext
+					shadow.UpdatedAt = now
+				} else {
+					state.credentialQuotaShadow = nil
+				}
+			}
+			if isUnauth {
+				state.LastError = nil
+				if strings.Contains(strings.ToLower(state.StatusMessage), "unauthorized") || isInvalidGrantErrorMessage(state.StatusMessage) {
+					state.StatusMessage = state.Quota.Reason
+				}
+			}
+			if !state.Quota.NextRecoverAt.IsZero() {
+				effectiveNext := state.Quota.NextRecoverAt
+				if state.forceCooldownUntil.After(effectiveNext) {
+					effectiveNext = state.forceCooldownUntil
+				}
+				if (state.credentialQuotaPropagated || state.Quota.Reason == "credential_quota") && auth.credQuotaForceUntil.After(effectiveNext) {
+					effectiveNext = auth.credQuotaForceUntil
+				}
+				nonQuota := time.Time{}
+				nonCapacity := time.Time{}
+				if state.forceCooldownUntil.After(now) && !state.quotaForceCooldownUntil.Equal(state.forceCooldownUntil) {
+					nonQuota = state.forceCooldownUntil
+					nonCapacity = state.forceCooldownUntil
+				}
+				if state.credentialQuotaShadow != nil && isModelStateActiveCooldown(state.credentialQuotaShadow, now) {
+					if state.credentialQuotaShadow.NextRetryAfter.After(effectiveNext) {
+						effectiveNext = state.credentialQuotaShadow.NextRetryAfter
+					}
+					if state.credentialQuotaShadow.nonQuotaCooldownUntil.After(nonQuota) {
+						nonQuota = state.credentialQuotaShadow.nonQuotaCooldownUntil
+					}
+					if state.credentialQuotaShadow.nonCapacityCooldownUntil.After(nonCapacity) {
+						nonCapacity = state.credentialQuotaShadow.nonCapacityCooldownUntil
+					}
+				}
+				state.nonQuotaCooldownUntil = nonQuota
+				state.nonCapacityCooldownUntil = nonCapacity
+				state.NextRetryAfter = effectiveNext
+			}
+			state.UpdatedAt = now
+			continue
+		}
+		if state.forceCooldownUntil.After(now) {
 			state.LastError = nil
 			if strings.Contains(strings.ToLower(state.StatusMessage), "unauthorized") || isInvalidGrantErrorMessage(state.StatusMessage) {
-				state.StatusMessage = state.Quota.Reason
+				state.StatusMessage = ErrorCodeForceCooldown
+			}
+			state.NextRetryAfter = state.forceCooldownUntil
+			if !state.quotaForceCooldownUntil.Equal(state.forceCooldownUntil) {
+				state.nonQuotaCooldownUntil = state.forceCooldownUntil
+				state.nonCapacityCooldownUntil = state.forceCooldownUntil
+			} else {
+				state.nonQuotaCooldownUntil = time.Time{}
+				state.nonCapacityCooldownUntil = time.Time{}
 			}
 			state.UpdatedAt = now
 			continue
@@ -1108,6 +1399,152 @@ func clearUnauthorizedModelStates(auth *Auth, now time.Time) []string {
 		updateAggregatedAvailability(auth, now)
 	}
 	return resumed
+}
+
+// reconcileAuthGrantCooldownAfterRefresh clears refresh-recoverable auth/grant
+// credential cooldowns on auth while preserving any still-active non-auth
+// credential cooldown (such as 403 VALIDATION_REQUIRED) or active quota layer.
+// It reports whether an auth/grant retry layer was cleared.
+func reconcileAuthGrantCooldownAfterRefresh(auth, existing *Auth, preserveNonAuth bool, now time.Time) bool {
+	if auth == nil {
+		return false
+	}
+	survivingNonAuth := time.Time{}
+	var survivingNonAuthErr *Error
+	if preserveNonAuth {
+		if auth.nonAuthCredentialRetryAfter.After(now) {
+			survivingNonAuth = auth.nonAuthCredentialRetryAfter
+			survivingNonAuthErr = auth.nonAuthCredentialLastError
+		}
+		if existing != nil && existing.nonAuthCredentialRetryAfter.After(survivingNonAuth) && existing.nonAuthCredentialRetryAfter.After(now) {
+			survivingNonAuth = existing.nonAuthCredentialRetryAfter
+			if existing.nonAuthCredentialLastError != nil {
+				survivingNonAuthErr = existing.nonAuthCredentialLastError
+			}
+		} else if existing != nil && survivingNonAuthErr == nil && existing.nonAuthCredentialLastError != nil && survivingNonAuth.After(now) {
+			survivingNonAuthErr = existing.nonAuthCredentialLastError
+		}
+	}
+
+	isAuthOrGrantErr := func(a *Auth, err *Error) bool {
+		if err == nil {
+			return false
+		}
+		return isUnauthorizedError(err) || isInvalidGrantResultError(err) || isTerminalRefreshError(a, err)
+	}
+	isAuthOrGrantFailure := (existing != nil && (hasUnauthorizedAuthFailure(existing) ||
+		existing.RequiresSignIn ||
+		(existing.RefreshError != nil && isTerminalRefreshError(existing, existing.RefreshError)) ||
+		isAuthOrGrantErr(existing, existing.LastError))) ||
+		isAuthOrGrantErr(auth, auth.LastError)
+
+	hadAuthGrantCredRetry := auth.credentialRetryAfter.After(survivingNonAuth) ||
+		(existing != nil && existing.credentialRetryAfter.After(survivingNonAuth))
+
+	if !isAuthOrGrantFailure && !hadAuthGrantCredRetry {
+		if preserveNonAuth && survivingNonAuth.After(now) {
+			if survivingNonAuth.After(auth.credentialRetryAfter) {
+				auth.credentialRetryAfter = survivingNonAuth
+			}
+			auth.nonAuthCredentialRetryAfter = survivingNonAuth
+			if survivingNonAuthErr != nil {
+				auth.nonAuthCredentialLastError = cloneError(survivingNonAuthErr)
+			}
+			if survivingNonAuth.After(auth.nonQuotaCooldownUntil) {
+				auth.nonQuotaCooldownUntil = survivingNonAuth
+			}
+			if existing != nil {
+				if existing.forceCooldownUntil.After(auth.forceCooldownUntil) {
+					auth.forceCooldownUntil = existing.forceCooldownUntil
+				}
+				auth.forceCooldownSeeded = existing.forceCooldownSeeded || auth.forceCooldownSeeded
+				if existing.cooldownRecordedSeq > auth.cooldownRecordedSeq {
+					auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
+				}
+				if auth.LastError == nil && existing.LastError != nil {
+					auth.LastError = cloneError(existing.LastError)
+				}
+				if auth.StatusMessage == "" {
+					auth.StatusMessage = existing.StatusMessage
+				}
+				if auth.Status == StatusActive {
+					auth.Status = existing.Status
+				}
+			}
+			updateAggregatedAvailability(auth, now)
+		}
+		return false
+	}
+
+	if preserveNonAuth && existing != nil {
+		if existing.forceCooldownUntil.After(auth.forceCooldownUntil) {
+			auth.forceCooldownUntil = existing.forceCooldownUntil
+		}
+		auth.forceCooldownSeeded = existing.forceCooldownSeeded || auth.forceCooldownSeeded
+		if existing.cooldownRecordedSeq > auth.cooldownRecordedSeq {
+			auth.cooldownRecordedSeq = existing.cooldownRecordedSeq
+		}
+	}
+
+	auth.credentialRetryAfter = survivingNonAuth
+	auth.nonAuthCredentialRetryAfter = survivingNonAuth
+	if survivingNonAuth.After(now) {
+		auth.nonAuthCredentialLastError = cloneError(survivingNonAuthErr)
+	} else {
+		auth.nonAuthCredentialLastError = nil
+	}
+
+	survivingNonQuota := survivingNonAuth
+	if preserveNonAuth && auth.forceCooldownUntil.After(survivingNonQuota) && !auth.quotaForceCooldownUntil.Equal(auth.forceCooldownUntil) {
+		survivingNonQuota = auth.forceCooldownUntil
+	}
+	auth.nonQuotaCooldownUntil = survivingNonQuota
+
+	hasActiveQuota := auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now)
+	hasSurvivingCredBlock := survivingNonAuth.After(now) || (preserveNonAuth && effectiveAuthForceUntil(auth).After(now))
+
+	if hasSurvivingCredBlock {
+		if isAuthOrGrantErr(auth, auth.LastError) || auth.LastError == nil {
+			if survivingNonAuthErr != nil {
+				auth.LastError = cloneError(survivingNonAuthErr)
+				auth.StatusMessage = survivingNonAuthErr.Message
+			} else {
+				auth.LastError = nil
+				if hasActiveQuota {
+					auth.StatusMessage = auth.Quota.Reason
+				} else if auth.StatusMessage == "" || strings.Contains(strings.ToLower(auth.StatusMessage), "unauthorized") || isInvalidGrantErrorMessage(auth.StatusMessage) {
+					auth.StatusMessage = "cooldown"
+				}
+			}
+		}
+		auth.Status = StatusError
+		auth.NextRetryAfter = time.Time{}
+		updateAggregatedAvailability(auth, now)
+		return true
+	}
+
+	if hasActiveQuota {
+		auth.Unavailable = true
+		auth.NextRetryAfter = auth.Quota.NextRecoverAt
+		if activeAuthForce := effectiveAuthForceUntil(auth); activeAuthForce.After(auth.NextRetryAfter) {
+			auth.NextRetryAfter = activeAuthForce
+		}
+		auth.LastError = nil
+		auth.StatusMessage = auth.Quota.Reason
+		return true
+	}
+
+	auth.Unavailable = false
+	auth.NextRetryAfter = time.Time{}
+	auth.cooldownRecordedSeq = 0
+	if !preserveNonAuth {
+		auth.forceCooldownUntil = time.Time{}
+		auth.quotaForceCooldownUntil = time.Time{}
+	}
+	auth.LastError = nil
+	auth.StatusMessage = ""
+	auth.Status = StatusActive
+	return true
 }
 
 // RefreshHomeSelectionAfterUnauthorized only reuses a newer snapshot already
@@ -1130,38 +1567,102 @@ func (m *Manager) RefreshHomeSelectionAfterUnauthorized(ctx context.Context, sel
 	return current, false, nil
 }
 
+// RefreshAfterUnauthorized refreshes a local credential once after an upstream 401
+// using the same rejection-marking and single-refresh rules as request execution.
+func (m *Manager) RefreshAfterUnauthorized(ctx context.Context, auth *Auth, execErr error, alreadyTried bool, clientHeaders ...http.Header) (*Auth, bool) {
+	return m.tryRefreshAfterUnauthorized(ctx, auth, execErr, alreadyTried, clientHeaders...)
+}
+
+func isUnauthorizedRefreshAttemptedError(err error) bool {
+	var attempted interface{ IsUnauthorizedRefreshAttempted() bool }
+	return errors.As(err, &attempted) && attempted.IsUnauthorizedRefreshAttempted()
+}
+
+func isAlternateTokenUnauthorizedError(err error) bool {
+	var alt interface{ IsAlternateTokenUnauthorized() bool }
+	if errors.As(err, &alt) && alt.IsAlternateTokenUnauthorized() {
+		return true
+	}
+	var authErr *Error
+	return errors.As(err, &authErr) && authErr != nil && authErr.Code == ErrorCodeAlternateTokenUnauthorized
+}
+
+func isUnclassifiedUnauthorizedError(err error) bool {
+	var unclassified interface{ IsUnclassifiedUnauthorized() bool }
+	if errors.As(err, &unclassified) && unclassified.IsUnclassifiedUnauthorized() {
+		return true
+	}
+	var authErr *Error
+	return errors.As(err, &authErr) && authErr != nil && authErr.Code == ErrorCodeUnclassifiedUnauthorized
+}
+
+func isTerminalUnauthorizedError(err error) bool {
+	var terminal interface{ IsTerminalUnauthorized() bool }
+	if errors.As(err, &terminal) && terminal.IsTerminalUnauthorized() {
+		return true
+	}
+	var authErr *Error
+	return errors.As(err, &authErr) && authErr != nil && authErr.Code == ErrorCodeTerminalUnauthorized
+}
+
 // tryRefreshAfterUnauthorized refreshes local OAuth credentials once after a
 // 401 so the current auth can be retried before fallback/suspend.
 func (m *Manager) tryRefreshAfterUnauthorized(ctx context.Context, auth *Auth, execErr error, alreadyTried bool, clientHeaders ...http.Header) (*Auth, bool) {
+	refreshed, ok, _ := m.refreshAfterUnauthorizedForRequest(ctx, auth, execErr, alreadyTried, clientHeaders...)
+	return refreshed, ok
+}
+
+func (m *Manager) refreshAfterUnauthorizedForRequest(ctx context.Context, auth *Auth, execErr error, alreadyTried bool, clientHeaders ...http.Header) (*Auth, bool, error) {
 	if m == nil || auth == nil || execErr == nil {
-		return auth, false
+		return auth, false, nil
 	}
-	// Request-scoped failures describe this request, not stale credentials.
-	// Refreshing would turn a direct error response into an implicit retry.
-	if isRequestScopedError(execErr) || !isUnauthorizedError(execErr) {
-		return auth, false
+	lockAntigravityRequestAfterUnauthorized(ctx, auth.Provider, execErr)
+	// Request-scoped and explicit hard-stop failures describe this request, not stale credentials.
+	// Refreshing would turn a direct stop/error response into an implicit retry.
+	if isRequestScopedError(execErr) || isRequestStopError(execErr) || isRequestTerminatedError(execErr) || isAntigravityTerminalPolicyStopError(auth.Provider, execErr) || !isUnauthorizedError(execErr) {
+		return auth, false, nil
 	}
 	// A 401 matched by a configured request-scoped rule is the rule's to handle: no rejection, no refresh.
-	if _, ruleMatched := matchRequestScopedErrorAction(auth, execErr, m.runtimeConfigSnapshot()); ruleMatched {
-		return auth, false
+	if _, ruleMatched := matchRequestScopedErrorAction(auth, execErr, m.requestScopedErrorConfig(ctx)); ruleMatched {
+		return auth, false, nil
+	}
+	// An alternate/downscoped token 401 (e.g. Antigravity v1alpha aicode) or an
+	// unclassified/unsafe 401 (e.g. truncated >4096B body or malformed JSON) must
+	// never condemn the standard OAuth access token or trigger a standard OAuth refresh.
+	if isAlternateTokenUnauthorizedError(execErr) || isUnclassifiedUnauthorizedError(execErr) || isTerminalUnauthorizedError(execErr) {
+		return auth, false, nil
+	}
+	// If the executor already performed an in-session 401 refresh attempt, do not
+	// mark stale pre-refresh tokens here or trigger a duplicate Manager refresh.
+	if isUnauthorizedRefreshAttemptedError(execErr) {
+		return auth, false, nil
+	}
+	if errOwnership := verifyAntigravityRequestCredential(ctx, auth.Provider, auth, false); errOwnership != nil {
+		return auth, false, errOwnership
 	}
 	failedToken := authAccessTokenForRequest(ctx, auth, clientHeaders...)
 	if failedToken != "" {
 		m.markRejectedAccessToken(auth.ID, failedToken)
 	}
 	if alreadyTried || !authHasRefreshCredential(auth) || hasUnauthorizedAuthFailure(auth) {
-		return auth, false
+		return auth, false, nil
 	}
 	log.Debugf("unauthorized response for %s (%s), refreshing credentials before fallback", auth.Provider, auth.ID)
 	refreshed, errRefresh := m.refreshAuthForRequest(ctx, auth.ID, failedToken)
+	if isRequestStopError(errRefresh) || isAntigravityTerminalPolicyStopError(auth.Provider, errRefresh) {
+		return auth, false, wrapRequestStopError(errRefresh)
+	}
 	if errRefresh != nil || refreshed == nil {
 		log.Debugf("credential refresh before fallback failed for %s (%s): %v", auth.Provider, auth.ID, errRefresh)
-		return auth, false
+		return auth, false, nil
 	}
 	if failedToken != "" && authAccessTokenForRequest(ctx, refreshed, clientHeaders...) == failedToken && (refreshed.RejectedAccessToken == failedToken || refreshed.RejectedSIWCAccessToken == failedToken) {
-		return auth, false
+		return auth, false, nil
 	}
-	return refreshed, true
+	if errOwnership := verifyPreparedAntigravityCredential(ctx, auth.Provider, auth, refreshed); errOwnership != nil {
+		return auth, false, errOwnership
+	}
+	return refreshed, true, nil
 }
 
 func invalidGrantBackoffDuration(failures int) time.Duration {
@@ -1180,7 +1681,7 @@ func invalidGrantBackoffDuration(failures int) time.Duration {
 }
 
 func (m *Manager) refreshAuth(ctx context.Context, id string) {
-	_, _ = m.refreshAuthForRequest(ctx, id, "")
+	_, _ = m.refreshAuthForRequest(withBackgroundRefresh(ctx), id, "")
 }
 
 // refreshAuthForRequest performs a synchronous credential refresh for the given auth.
@@ -1191,6 +1692,13 @@ func (m *Manager) refreshAuthForRequest(ctx context.Context, id, failedAccessTok
 }
 
 type forceRefreshContextKey struct{}
+type bulkForceRefreshContextKey struct{}
+
+var errBulkRefreshAntigravityPaused = errors.New("antigravity: bulk refresh skipped for a suspended or rejected credential")
+
+func (m *Manager) shouldSkipAntigravityBulkRefresh(auth *Auth) bool {
+	return m.shouldSkipAntigravityTOSRefresh(auth) || (auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") && authHasUnchangedRejectedRefreshToken(auth))
+}
 
 // WithForceRefresh marks ctx as an explicit forced credential refresh.
 func WithForceRefresh(ctx context.Context) context.Context {
@@ -1228,6 +1736,7 @@ func (m *Manager) markRejectedAccessToken(id, failedAccessToken string) {
 		current.Generation++
 		current.UpdatedAt = time.Now()
 		m.auths[id] = current
+		m.notifyAuthChangeLocked(id)
 		if m.scheduler != nil {
 			m.scheduler.upsertAuth(current.Clone())
 		}
@@ -1235,10 +1744,21 @@ func (m *Manager) markRejectedAccessToken(id, failedAccessToken string) {
 	m.mu.Unlock()
 }
 
+var (
+	errVerifyCredentialRemoved    = errors.New("credential removed before or during refresh")
+	errVerifyCredentialSuperseded = errors.New("credential superseded before or during refresh")
+)
+
 func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAccessToken string, registrationEpoch uint64) (*Auth, error) {
+	return m.refreshAuthForRequestAtVersion(ctx, id, failedAccessToken, registrationEpoch, 0)
+}
+
+func (m *Manager) refreshAuthForRequestAtVersion(ctx context.Context, id, failedAccessToken string, registrationEpoch, credentialVersion uint64) (*Auth, error) {
 	if m == nil {
 		return nil, errors.New("auth manager is nil")
 	}
+	var onPersistDone func()
+	ctx, onPersistDone = detachAutoRefreshPersistDone(ctx)
 	forceRefresh := isForceRefreshContext(ctx)
 	ctx = cliproxyexecutor.WithoutRequestProxyURL(ctx)
 	if ctx == nil {
@@ -1251,18 +1771,15 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	if id == "" {
 		return nil, errors.New("auth id is empty")
 	}
-	if failedAccessToken != "" {
+	if credentialVersion == 0 && failedAccessToken != "" {
 		m.markRejectedAccessToken(id, failedAccessToken)
 	}
 
-	lockValue, _ := m.refreshLocks.LoadOrStore(id, &authRefreshLock{})
-	lock, _ := lockValue.(*authRefreshLock)
-	if lock == nil {
-		lock = &authRefreshLock{}
-		m.refreshLocks.Store(id, lock)
+	releaseRefresh, errLock := m.lockRefreshContext(ctx, id)
+	if errLock != nil {
+		return nil, errLock
 	}
-	lock.mu.Lock()
-	defer lock.mu.Unlock()
+	defer releaseRefresh()
 
 	m.mu.RLock()
 	auth := m.auths[id].Clone()
@@ -1274,7 +1791,16 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 		exec, _ = m.executorLocked(executorKeyFromAuth(auth))
 	}
 	m.mu.RUnlock()
-	if auth == nil || exec == nil {
+	if auth == nil {
+		if credentialVersion != 0 {
+			return nil, errVerifyCredentialRemoved
+		}
+		return nil, errors.New("auth or executor not found")
+	}
+	if bulk, _ := ctx.Value(bulkForceRefreshContextKey{}).(bool); bulk && m.shouldSkipAntigravityBulkRefresh(auth) {
+		return nil, errBulkRefreshAntigravityPaused
+	}
+	if exec == nil {
 		return nil, errors.New("auth or executor not found")
 	}
 	if strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
@@ -1291,10 +1817,22 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 		}
 	}
 	if registrationEpoch != 0 && auth.RegistrationEpoch != registrationEpoch {
+		if credentialVersion != 0 {
+			return nil, errVerifyCredentialSuperseded
+		}
 		return nil, errors.New("auth registration changed before refresh")
+	}
+	if credentialVersion != 0 && auth.CredentialVersion != credentialVersion {
+		return nil, errVerifyCredentialSuperseded
+	}
+	if credentialVersion != 0 && failedAccessToken != "" {
+		m.markRejectedAccessToken(id, failedAccessToken)
 	}
 	if hasDisabledInvalidGrantFailure(auth) && !forceRefresh {
 		return nil, errors.New("auth is disabled with invalid grant")
+	}
+	if isBackgroundRefreshContext(ctx) && m.shouldSkipAntigravityTOSRefresh(auth) && !forceRefresh {
+		return nil, errors.New("auth refresh skipped due to antigravity tos_violation")
 	}
 	if hasUnauthorizedAuthFailure(auth) && !forceRefresh {
 		return nil, errors.New("auth is unauthorized")
@@ -1348,6 +1886,8 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 			return nil, errors.New("refresh token requires sign-in")
 		}
 		// Access token has expired (or was rejected by a 401) while refresh grant remains terminally rejected.
+		shouldReschedule := false
+		shouldUnschedule := false
 		m.mu.Lock()
 		if current := m.auths[id]; current != nil &&
 			current.RegistrationEpoch == auth.RegistrationEpoch &&
@@ -1377,14 +1917,28 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 			current.LastError = refreshAccessError(current, msg, accessTokenRejected, wasTerminalUnauthorized)
 			if current.LastError.Code == "refresh_outcome_unknown" {
 				current.StatusMessage = current.LastError.Message
+				if current.Status != StatusDisabled {
+					// Retain a positive recovery check delay for both job and on-demand paths.
+					current.NextRefreshAfter = checkNow.Add(refreshCheckInterval)
+					shouldReschedule = true
+				} else {
+					shouldUnschedule = true
+				}
+			} else {
+				shouldUnschedule = true
 			}
 			m.auths[id] = current
+			m.notifyAuthChangeLocked(id)
 			if m.scheduler != nil {
 				m.scheduler.upsertAuth(current.Clone())
 			}
 		}
 		m.mu.Unlock()
-		m.queueRefreshUnschedule(id)
+		if shouldReschedule {
+			m.queueRefreshReschedule(id)
+		} else if shouldUnschedule {
+			m.queueRefreshUnschedule(id)
+		}
 		if auth.RefreshError != nil {
 			return nil, auth.RefreshError
 		}
@@ -1392,14 +1946,57 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	}
 
 	base := auth.Clone()
+	if errOwnership := verifyAntigravityRequestCredential(ctx, base.Provider, base, false); errOwnership != nil {
+		return nil, errOwnership
+	}
 	updated, err := exec.Refresh(ctx, base.Clone())
+	// A background refresh has no request to replay. Its existing version
+	// checks protect the store; only an in-flight request needs lineage proof.
+	if err == nil && requestAttemptedAuthsFromContext(ctx) != nil {
+		if errOwnership := verifyPreparedAntigravityCredential(ctx, base.Provider, base, updated); errOwnership != nil {
+			return nil, errOwnership
+		}
+	}
+	// TOS and account validation are credential state, not just request stops.
+	// Let the existing refresh failure handling record them before returning.
+	recordAntigravityDenial := isAntigravityProvider(base.Provider) &&
+		(isTOSViolationErrorForProvider(base.Provider, err) || isAntigravityValidationRequiredError(err))
+	if !recordAntigravityDenial && (isRequestStopError(err) || isAntigravityTerminalPolicyStopError(base.Provider, err)) {
+		return nil, wrapRequestStopError(err)
+	}
+	if credentialVersion != 0 && err != nil && ctx != nil && ctx.Err() != nil && !codex.IsRefreshOutcomeUnknown(err) {
+		return nil, ctx.Err()
+	}
 	now := time.Now()
-	if err != nil && errors.Is(err, context.Canceled) && !codex.IsRefreshOutcomeUnknown(err) {
+	isRefreshDeferred := errors.Is(err, baseauth.ErrRefreshDeferred) || errors.Is(err, codex.ErrSIWCRefreshDeferred)
+	refreshCanceled := (errors.Is(err, context.Canceled) || isRefreshDeferred) && !codex.IsRefreshOutcomeUnknown(err)
+	if refreshCanceled {
+		var partitions interface {
+			OuterRefreshError() error
+			SIWCRefreshError() error
+		}
+		if errors.As(err, &partitions) {
+			for _, partitionErr := range []error{partitions.OuterRefreshError(), partitions.SIWCRefreshError()} {
+				if partitionErr != nil && !errors.Is(partitionErr, context.Canceled) && !errors.Is(partitionErr, baseauth.ErrRefreshDeferred) && !errors.Is(partitionErr, codex.ErrSIWCRefreshDeferred) {
+					refreshCanceled = false
+					break
+				}
+			}
+		}
+	}
+	if refreshCanceled {
 		log.Debugf("refresh canceled for %s, %s", auth.Provider, auth.ID)
+		backoff := time.Second
+		if isRefreshDeferred {
+			backoff = refreshCheckInterval
+		}
+		retryAfter := now.Add(backoff)
 		m.mu.Lock()
 		if current := m.auths[id]; current != nil {
-			if current.NextRefreshAfter.IsZero() || current.NextRefreshAfter.Before(now) {
-				current.NextRefreshAfter = now.Add(time.Second)
+			pendingJob := m.refreshJobs[id]
+			isJobPending := pendingJob != nil && current.NextRefreshAfter.Equal(pendingJob.pendingUntil)
+			if isJobPending || current.NextRefreshAfter.IsZero() || current.NextRefreshAfter.Before(retryAfter) {
+				current.NextRefreshAfter = retryAfter
 			}
 			m.auths[id] = current
 			if m.scheduler != nil {
@@ -1432,13 +2029,21 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	if err != nil {
 		unauthorized := isUnauthorizedError(err)
 		invalidGrant := isInvalidGrantError(err)
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
+			unauthorized = statusCodeFromError(err) == http.StatusUnauthorized
+			invalidGrant = invalidGrant && isTerminalRefreshError(auth, err)
+		}
 		shouldReschedule := false
 		isDisabled := false
 		shouldUnschedule := false
+		tosViolationRefresh := false
 		m.mu.Lock()
 		if current := m.auths[id]; current != nil {
 			if base != nil && (current.RegistrationEpoch != base.RegistrationEpoch || current.CredentialVersion != base.CredentialVersion || secretGrantChanged(base, current)) {
 				m.mu.Unlock()
+				if credentialVersion != 0 {
+					return nil, errVerifyCredentialSuperseded
+				}
 				return nil, err
 			}
 			if hasUnauthorizedAuthFailure(current) && !forceRefresh {
@@ -1456,21 +2061,50 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 				current.NextRefreshAfter = time.Time{}
 				current.NextRetryAfter = time.Time{}
 				current.RefreshError = sanitizedRefreshErr
-				if terminalRefresh || isInvalidGrantError(err) {
-					current.RequiresSignIn = true
-					recordRejectedRefreshTokens(current, err)
-					if current.RenewalEventAt.IsZero() {
-						current.RenewalEventAt = now
+				tosViolationUnauth := isTOSViolationResultError(sanitizedRefreshErr)
+				if tosViolationUnauth {
+					current.StatusMessage = "tos_violation"
+					current.Status = StatusDisabled
+					current.Disabled = true
+					current.RefreshFailures = 0
+					current.RequiresSignIn = false
+					current.RejectedRefreshToken = ""
+					current.RejectedSIWCRefreshToken = ""
+					current.LastError = cloneError(sanitizedRefreshErr)
+					persistTOSViolationMetadata(current, sanitizedRefreshErr)
+					if m.shouldSkipAntigravityTOSRefresh(current) {
+						current.NextRefreshAfter = time.Time{}
+						shouldUnschedule = true
+					} else {
+						current.NextRefreshAfter = now.Add(refreshFailureBackoff)
+						shouldReschedule = true
 					}
-					current.LastError = &Error{Code: "unauthorized", Message: sanitizedRefreshErr.Message, HTTPStatus: http.StatusUnauthorized}
-					current.StatusMessage = "unauthorized (refresh token invalid)"
+				} else {
+					if terminalRefresh || invalidGrant {
+						current.RequiresSignIn = true
+						recordRejectedRefreshTokens(current, err)
+						if current.RenewalEventAt.IsZero() {
+							current.RenewalEventAt = now
+						}
+						current.LastError = &Error{Code: "unauthorized", Message: sanitizedRefreshErr.Message, HTTPStatus: http.StatusUnauthorized}
+						current.StatusMessage = "unauthorized (refresh token invalid)"
+					}
+					shouldUnschedule = true
 				}
 				m.auths[id] = current
+				m.notifyAuthChangeLocked(id)
 				if m.scheduler != nil {
 					m.scheduler.upsertAuth(current.Clone())
 				}
 				m.mu.Unlock()
-				m.queueRefreshUnschedule(id)
+				if tosViolationUnauth {
+					m.persistRefreshedTOSViolation(ctx, id, base)
+				}
+				if shouldReschedule {
+					m.queueRefreshReschedule(id)
+				} else if shouldUnschedule {
+					m.queueRefreshUnschedule(id)
+				}
 				return nil, err
 			}
 			current.Generation++
@@ -1502,7 +2136,23 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 			// failedAccessToken is set only when upstream rejected this exact access
 			// token. Its expiry time no longer proves it is usable.
 			accessTokenRejected := failedAccessToken != "" && authMatchesTokenPartition(current, failedAccessToken)
-			if isDisabled && invalidGrant {
+			tosViolationRefresh = isTOSViolationResultError(current.LastError)
+			if tosViolationRefresh {
+				current.StatusMessage = "tos_violation"
+				current.Status = StatusDisabled
+				current.Disabled = true
+				current.Unavailable = true
+				current.NextRetryAfter = time.Time{}
+				current.RefreshFailures = 0
+				persistTOSViolationMetadata(current, current.LastError)
+				if m.shouldSkipAntigravityTOSRefresh(current) {
+					current.NextRefreshAfter = time.Time{}
+					shouldUnschedule = true
+				} else {
+					current.NextRefreshAfter = now.Add(refreshFailureBackoff)
+					shouldReschedule = true
+				}
+			} else if isDisabled && invalidGrant {
 				current.Unavailable = true
 				current.Status = StatusDisabled
 				current.NextRefreshAfter = time.Time{}
@@ -1565,12 +2215,20 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 					current.LastError = refreshAccessError(current, sanitizedRefreshErr.Message, accessTokenRejected, wasTerminalUnauthorized)
 					if current.LastError.Code == "refresh_outcome_unknown" {
 						current.StatusMessage = current.LastError.Message
-					} else if unauthorized {
-						current.StatusMessage = "unauthorized"
+						if current.Status != StatusDisabled {
+							current.NextRefreshAfter = now.Add(refreshCheckInterval)
+							shouldReschedule = true
+						} else {
+							shouldUnschedule = true
+						}
 					} else {
-						current.StatusMessage = "unauthorized (refresh token invalid)"
+						if unauthorized {
+							current.StatusMessage = "unauthorized"
+						} else {
+							current.StatusMessage = "unauthorized (refresh token invalid)"
+						}
+						shouldUnschedule = true
 					}
-					shouldUnschedule = true
 				} else if invalidGrant {
 					current.RefreshFailures++
 					current.NextRefreshAfter = now.Add(invalidGrantBackoffDuration(current.RefreshFailures))
@@ -1624,12 +2282,25 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 					log.Warnf("credential refresh failed for %s (%s): %s; retaining active credential as access token is unexpired", current.Provider, current.ID, sanitizedRefreshErr.Message)
 				}
 			}
+			if shouldReschedule && !terminalRefresh && !tosViolationRefresh {
+				if retryAfter := retryAfterFromError(err); retryAfter != nil && *retryAfter > 0 {
+					if retryAt := now.Add(*retryAfter); retryAt.After(current.NextRefreshAfter) {
+						current.NextRefreshAfter = retryAt
+					}
+				}
+			}
 			m.auths[id] = current
+			if shouldUnschedule || tosViolationRefresh || hasUnauthorizedAuthFailure(current) || (current.LastError != nil && current.LastError.Code == "refresh_outcome_unknown" && current.Unavailable) {
+				m.notifyAuthChangeLocked(id)
+			}
 			if m.scheduler != nil {
 				m.scheduler.upsertAuth(current.Clone())
 			}
 		}
 		m.mu.Unlock()
+		if tosViolationRefresh {
+			m.persistRefreshedTOSViolation(ctx, id, base)
+		}
 		if shouldReschedule {
 			m.queueRefreshReschedule(id)
 		} else if shouldUnschedule {
@@ -1656,14 +2327,20 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	applyPreservedRejectedTokens(base, updated, true)
 	canServeWithAccessToken := !updated.RequiresSignIn || updated.HasValidAccessToken(now)
 	if canServeWithAccessToken && (updated.RejectedAccessToken == "" || authAccessToken(updated) != updated.RejectedAccessToken) {
-		updated.LastError = nil
-		updated.StatusMessage = ""
-		updated.Unavailable = false
 		updated.RefreshFailures = 0
-		if updated.Status == StatusError || updated.Status == "" {
-			updated.Status = StatusActive
+		cleared := reconcileAuthGrantCooldownAfterRefresh(updated, base, true, now)
+		if !cleared && !updated.credentialRetryAfter.After(now) && !effectiveAuthForceUntil(updated).After(now) && !(updated.Quota.Exceeded && updated.Quota.NextRecoverAt.After(now)) {
+			updated.LastError = nil
+			updated.StatusMessage = ""
+			updated.Unavailable = false
+			if updated.Status == StatusError || updated.Status == "" {
+				updated.Status = StatusActive
+			}
 		}
 		_ = clearUnauthorizedModelStates(updated, now)
+		if updated.credentialRetryAfter.After(now) || effectiveAuthForceUntil(updated).After(now) {
+			updateAggregatedAvailability(updated, now)
+		}
 	} else if !canServeWithAccessToken && !updated.Disabled && updated.Status != StatusDisabled {
 		updated.Unavailable = true
 		updated.Status = StatusError
@@ -1683,14 +2360,27 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	}
 	// A successful refresh may have rotated upstream tokens after cancellation.
 	// Commit its result with context values intact; keep epoch checks and save ordering.
-	saved, errUpdate := m.UpdateRefreshedAuth(context.WithoutCancel(ctx), base, updated)
+	commitCtx := context.WithoutCancel(ctx)
+	if onPersistDone != nil {
+		commitCtx = withAutoRefreshPersistDone(commitCtx, onPersistDone)
+	}
+	saved, committed, baseSuperseded, errUpdate := m.updateRefreshedAuthWithStatus(commitCtx, base, updated)
 	if errUpdate != nil {
 		// Warn, not debug: a restart after a lost persist fails with invalid_grant.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("persist refreshed auth %s (%s) failed: %v", auth.Provider, auth.ID, errUpdate)
+		if credentialVersion != 0 && strings.Contains(errUpdate.Error(), "stale registration epoch") {
+			return nil, errVerifyCredentialSuperseded
+		}
 		return nil, errUpdate
 	}
 	if saved == nil {
+		if credentialVersion != 0 {
+			return nil, errVerifyCredentialRemoved
+		}
 		return nil, fmt.Errorf("auth %s not found", id)
+	}
+	if credentialVersion != 0 && (!committed || baseSuperseded) {
+		return nil, errVerifyCredentialSuperseded
 	}
 	targetAuth := saved
 	supportedModels, regEpoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(id)
@@ -1705,6 +2395,38 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 		registry.GetGlobalRegistry().ApplyClientModelProjections(id, regEpoch, targetAuth.Generation, projections)
 	}
 	return saved.Clone(), nil
+}
+
+// persistRefreshedTOSViolation durably saves TOS deactivation and appeal
+// metadata recorded during a failed refresh while respecting lock ordering.
+func (m *Manager) persistRefreshedTOSViolation(ctx context.Context, id string, base *Auth) {
+	if m == nil || id == "" {
+		return
+	}
+	releaseMutation := m.lockAuthMutation(id)
+	defer releaseMutation()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current := m.auths[id]
+	if current == nil {
+		return
+	}
+	if base != nil && (current.RegistrationEpoch != base.RegistrationEpoch || current.CredentialVersion != base.CredentialVersion || secretGrantChanged(base, current)) {
+		return
+	}
+	if !isTOSViolationResultError(current.LastError) {
+		return
+	}
+	authID := current.ID
+	provider := current.Provider
+	if errPersist := m.persistLocked(context.WithoutCancel(ctx), current); errPersist != nil {
+		diag := internallogging.SafeDiagnosticForLog(errPersist.Error())
+		if diag == "" {
+			diag = internallogging.SafeErrorDiagnostic(errPersist)
+		}
+		// Ordinary persistence failures remain non-fatal, but never silent.
+		log.WithFields(log.Fields{"auth_id": authID, "credential": authID, "provider": provider}).Warnf("failed to persist refreshed TOS violation for auth %s (%s): %s", provider, authID, diag)
+	}
 }
 
 // ForceRefreshAuth triggers an immediate synchronous refresh for the credential.
@@ -1747,7 +2469,7 @@ func (m *Manager) ForceRefreshAll(ctx context.Context) []ForceRefreshResult {
 	m.mu.RLock()
 	ids := make([]string, 0, len(m.auths))
 	for id, auth := range m.auths {
-		if auth != nil && !auth.Disabled && (authHasRefreshCredential(auth) || auth.Runtime != nil) {
+		if auth != nil && !auth.Disabled && !m.shouldSkipAntigravityBulkRefresh(auth) && (authHasRefreshCredential(auth) || auth.Runtime != nil) {
 			ids = append(ids, id)
 		}
 	}
@@ -1792,7 +2514,7 @@ func (m *Manager) ForceRefreshAll(ctx context.Context) []ForceRefreshResult {
 					continue
 				}
 
-				_, err := m.ForceRefreshAuth(ctx, job.authID)
+				_, err := m.ForceRefreshAuth(context.WithValue(ctx, bulkForceRefreshContextKey{}, true), job.authID)
 				res := ForceRefreshResult{ID: job.authID, Success: err == nil}
 				if err != nil {
 					res.Error = err.Error()
