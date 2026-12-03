@@ -98,6 +98,14 @@ func isValidGeminiCodeExecutionResultPart(cer ojson.Result) bool {
 	return cer.IsObject() && (strings.TrimSpace(cer.Get("output").String()) != "" || strings.TrimSpace(cer.Get("outcome").String()) != "")
 }
 
+func isValidGeminiAudioTranscriptionPart(at ojson.Result) bool {
+	if !at.IsObject() {
+		return false
+	}
+	text := at.Get("text")
+	return text.Type == ojson.String && strings.TrimSpace(text.String()) != ""
+}
+
 // InspectGeminiZeroOutputPayload inspects a Gemini or Antigravity JSON/SSE payload without modifying it.
 func InspectGeminiZeroOutputPayload(payload []byte, allowResponseWrapper bool) GeminiPayloadInspection {
 	var out GeminiPayloadInspection
@@ -149,8 +157,12 @@ func InspectGeminiZeroOutputPayload(payload []byte, allowResponseWrapper bool) G
 	}
 
 	for _, cand := range candList {
-		if fr := strings.TrimSpace(cand.Get("finishReason").String()); fr != "" && out.FinishReason == "" {
-			out.FinishReason = strings.Clone(fr)
+		if out.FinishReason == "" {
+			if fr := strings.TrimSpace(cand.Get("finishReason").String()); fr != "" {
+				out.FinishReason = strings.Clone(fr)
+			} else if frSnake := strings.TrimSpace(cand.Get("finish_reason").String()); frSnake != "" {
+				out.FinishReason = strings.Clone(frSnake)
+			}
 		}
 		if chunks := cand.Get("groundingMetadata.groundingChunks"); chunks.IsArray() && len(chunks.Array()) > 0 {
 			out.HasVisibleOutput = true
@@ -164,7 +176,8 @@ func InspectGeminiZeroOutputPayload(payload []byte, allowResponseWrapper bool) G
 				isValidGeminiInlineDataPart(part.Get("inlineData")) || isValidGeminiInlineDataPart(part.Get("inline_data")) ||
 				isValidGeminiFileDataPart(part.Get("fileData")) || isValidGeminiFileDataPart(part.Get("file_data")) ||
 				isValidGeminiExecutableCodePart(part.Get("executableCode")) || isValidGeminiExecutableCodePart(part.Get("executable_code")) ||
-				isValidGeminiCodeExecutionResultPart(part.Get("codeExecutionResult")) || isValidGeminiCodeExecutionResultPart(part.Get("code_execution_result"))
+				isValidGeminiCodeExecutionResultPart(part.Get("codeExecutionResult")) || isValidGeminiCodeExecutionResultPart(part.Get("code_execution_result")) ||
+				isValidGeminiAudioTranscriptionPart(part.Get("audioTranscription")) || isValidGeminiAudioTranscriptionPart(part.Get("audio_transcription"))
 			text := part.Get("text").String()
 			if part.Get("thought").Bool() {
 				if text != "" || hasMediaOrTool {
@@ -200,6 +213,7 @@ type GeminiZeroOutputStreamGuard struct {
 	responseFormat       sdktranslator.Format
 	pendingShells        [][]byte
 	sawCandidateShell    bool
+	sawMeaningfulOutput  bool
 	sawVisibleOutput     bool
 	emittedToOut         bool
 	abnormalFinishReason string
@@ -254,6 +268,11 @@ func (g *GeminiZeroOutputStreamGuard) postCommitErrorAction() GeminiZeroOutputSt
 // Observe inspects a raw upstream payload (before usage-metadata filtering) and decides
 // whether to buffer, flush/emit, or abort with a zero-output failure.
 func (g *GeminiZeroOutputStreamGuard) Observe(rawPayload []byte) ([][]byte, GeminiZeroOutputStreamAction, string) {
+	return g.ObserveWithEarlyUsage(rawPayload, false)
+}
+
+// ObserveWithEarlyUsage lets an upstream usage frame flush pending shells without disabling terminal failure checks.
+func (g *GeminiZeroOutputStreamGuard) ObserveWithEarlyUsage(rawPayload []byte, allowEarlyUsage bool) ([][]byte, GeminiZeroOutputStreamAction, string) {
 	if g == nil {
 		return nil, GeminiZeroOutputEmit, ""
 	}
@@ -279,10 +298,13 @@ func (g *GeminiZeroOutputStreamGuard) Observe(rawPayload []byte) ([][]byte, Gemi
 		return nil, GeminiZeroOutputContinue, g.abnormalFinishReason
 	}
 
-	if !g.emittedToOut && insp.FinishReason == "" && !insp.HasVisibleOutput && !insp.HasThoughtOutput && !insp.HasPromptBlock {
-		if insp.HasCandidate || insp.HasUsageMetadata {
-			g.sawCandidateShell = true
-		}
+	if insp.HasVisibleOutput || insp.HasThoughtOutput || insp.HasPromptBlock || insp.FinishReason != "" {
+		g.sawMeaningfulOutput = true
+	} else if insp.HasCandidate || insp.HasUsageMetadata {
+		g.sawCandidateShell = true
+	}
+
+	if !(allowEarlyUsage && insp.HasUsageMetadata) && !g.emittedToOut && insp.FinishReason == "" && !insp.HasVisibleOutput && !insp.HasThoughtOutput && !insp.HasPromptBlock {
 		g.pendingShells = append(g.pendingShells, bytes.Clone(rawPayload))
 		return nil, GeminiZeroOutputContinue, ""
 	}
@@ -303,11 +325,11 @@ func (g *GeminiZeroOutputStreamGuard) Finalize() ([][]byte, GeminiZeroOutputStre
 	if g.abnormalFinishReason != "" {
 		return nil, g.postCommitErrorAction(), g.abnormalFinishReason
 	}
+	if g.sawCandidateShell && !g.sawMeaningfulOutput {
+		g.pendingShells = nil
+		return nil, GeminiZeroOutputFailNow, ""
+	}
 	if len(g.pendingShells) > 0 {
-		if !g.emittedToOut && g.sawCandidateShell {
-			g.pendingShells = nil
-			return nil, GeminiZeroOutputFailNow, ""
-		}
 		flush := g.pendingShells
 		g.pendingShells = nil
 		return flush, GeminiZeroOutputEmit, ""
