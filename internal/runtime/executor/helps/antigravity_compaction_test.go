@@ -1,10 +1,11 @@
 package helps
 
 import (
-	"encoding/json"
+	"bytes"
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -69,8 +70,17 @@ func TestPrepareAntigravityCompactionSummaryPayload(t *testing.T) {
 		"tools": [{"type": "function", "name": "bash"}],
 		"tool_choice": "auto",
 		"previous_response_id": "resp-old",
+		"text": {
+			"format": {
+				"type": "json_schema",
+				"name": "strict_bool",
+				"strict": true,
+				"schema": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": false}
+			}
+		},
 		"input": [
 			{"type": "additional_tools", "tools": [{"type": "function", "name": "exec_command"}]},
+			{"type": "configuration_update", "instructions": "Be brief"},
 			{"type": "message", "role": "user", "content": "hi"},
 			{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]},
 			{"type": "compaction_trigger"}
@@ -94,6 +104,9 @@ func TestPrepareAntigravityCompactionSummaryPayload(t *testing.T) {
 	if ojson.GetBytes(prepared, "previous_response_id").Exists() {
 		t.Fatal("expected previous_response_id to be removed")
 	}
+	if ojson.GetBytes(prepared, "text").Exists() {
+		t.Fatal("expected text format constraints to be removed")
+	}
 
 	input := ojson.GetBytes(prepared, "input").Array()
 	if len(input) != 3 {
@@ -106,6 +119,9 @@ func TestPrepareAntigravityCompactionSummaryPayload(t *testing.T) {
 		}
 		if item.Get("type").String() == "additional_tools" {
 			t.Fatal("additional_tools must be removed from summary payload")
+		}
+		if item.Get("type").String() == "configuration_update" {
+			t.Fatal("configuration_update must be removed from summary payload")
 		}
 	}
 
@@ -356,5 +372,30 @@ func TestExpandRecognizedResponsesCompactionCapsules_PreservesForeign(t *testing
 	badOpts := cliproxyexecutor.Options{}
 	if errBad := ExpandRecognizedResponsesCompactionCapsules(&badReq, &badOpts); errBad == nil {
 		t.Fatal("expected error for corrupted CPA compaction capsule, got nil")
+	}
+}
+
+func TestAntigravityCompactionIDsAreDistinctAndStableWithinStream(t *testing.T) {
+	seen := make(map[string]bool)
+	check := func(id string) {
+		t.Helper()
+		if id == "" || seen[id] {
+			t.Fatalf("missing or duplicate compaction ID: %q", id)
+		}
+		seen[id] = true
+	}
+	for range 32 {
+		response := ojson.ParseBytes(BuildAntigravityCompactionResponse("model", "capsule", 0, 0, 0))
+		check(response.Get("id").String())
+		check(response.Get("output.0.id").String())
+		frames := BuildAntigravityCompactionStreamChunks("model", "capsule", 0, 0, 0)
+		created := ojson.ParseBytes(JSONPayload(bytes.SplitN(frames[0], []byte("\n"), 3)[1])).Get("response.id").String()
+		added := ojson.ParseBytes(JSONPayload(bytes.SplitN(frames[2], []byte("\n"), 3)[1])).Get("item.id").String()
+		check(created)
+		check(added)
+		completed := ojson.ParseBytes(JSONPayload(bytes.SplitN(frames[4], []byte("\n"), 3)[1]))
+		if completed.Get("response.id").String() != created || completed.Get("response.output.0.id").String() != added {
+			t.Fatal("streamed compaction IDs changed before completion")
+		}
 	}
 }
