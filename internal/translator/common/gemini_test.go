@@ -1,6 +1,7 @@
 package common
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
@@ -383,4 +384,303 @@ func TestSetGeminiFunctionResponseResult(t *testing.T) {
 			t.Fatalf("expected string type under response.result, got %s (raw: %s)", val.Type, val.Raw)
 		}
 	})
+
+	t.Run("wraps non-object values under .result when path targets response object", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			result  ojson.Result
+			wantRaw string
+		}{
+			{name: "string", result: ojson.Parse(`"Task started in background"`), wantRaw: `{"result":"Task started in background"}`},
+			{name: "array", result: ojson.Parse(`[{"type":"text","text":"ok"}]`), wantRaw: `{"result":[{"type":"text","text":"ok"}]}`},
+			{name: "number", result: ojson.Parse(`42`), wantRaw: `{"result":42}`},
+			{name: "boolean", result: ojson.Parse(`true`), wantRaw: `{"result":true}`},
+			{name: "null", result: ojson.Parse(`null`), wantRaw: `{"result":null}`},
+			{name: "missing", result: ojson.Result{}, wantRaw: `{"result":""}`},
+			{name: "object preserved", result: ojson.Parse(`{"ok":true}`), wantRaw: `{"ok":true}`},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				part := []byte(`{"functionResponse":{"name":"test","response":{}}}`)
+				updated := SetGeminiFunctionResponseResult(part, "functionResponse.response", tt.result)
+				resp := ojson.GetBytesNoCopy(updated, "functionResponse.response")
+				if !resp.Exists() || !resp.IsObject() {
+					t.Fatalf("functionResponse.response = %s (type=%s), want JSON object", resp.Raw, resp.Type)
+				}
+				if resp.Raw != tt.wantRaw {
+					t.Fatalf("functionResponse.response = %s, want %s", resp.Raw, tt.wantRaw)
+				}
+			})
+		}
+	})
+}
+
+func TestSetGeminiFunctionResponseResultDoc(t *testing.T) {
+	// Nil doc must be a safe no-op.
+	SetGeminiFunctionResponseResultDoc(nil, "functionResponse.response", ojson.Parse(`"ok"`))
+	SetGeminiFunctionResponseRawDoc(nil, "functionResponse.response", `"ok"`)
+
+	t.Run("replaces existing $ref object cleanly under response.result", func(t *testing.T) {
+		doc := ojson.NewDocString(`{"functionResponse":{"name":"test","response":{"schema":{"$ref":"#/defs/A"}}}}`)
+		res := ojson.Parse(`{"schema":{"$ref":"#/defs/A"}}`)
+		SetGeminiFunctionResponseResultDoc(doc, "functionResponse.response", res)
+		resp := ojson.GetBytesNoCopy(doc.Bytes(), "functionResponse.response")
+		if !resp.IsObject() {
+			t.Fatalf("response = %s, want object", resp.Raw)
+		}
+		if resp.Get("schema").Exists() {
+			t.Fatalf("stale $ref key remained in response: %s", resp.Raw)
+		}
+		if resp.Get("result").Type != ojson.String {
+			t.Fatalf("response.result = %s (type=%s), want string", resp.Get("result").Raw, resp.Get("result").Type)
+		}
+	})
+
+	t.Run("raw wrapper handles non-object and empty inputs on response path", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			rawJSON string
+			wantRaw string
+		}{
+			{name: "empty", rawJSON: "   ", wantRaw: `{"result":""}`},
+			{name: "plain string", rawJSON: `"hello"`, wantRaw: `{"result":"hello"}`},
+			{name: "invalid raw fallback", rawJSON: `plain text`, wantRaw: `{"result":"plain text"}`},
+			{name: "array", rawJSON: `[1,2]`, wantRaw: `{"result":[1,2]}`},
+			{name: "object", rawJSON: `{"ok":true}`, wantRaw: `{"ok":true}`},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				doc := ojson.NewDocString(`{"functionResponse":{"name":"test","response":{}}}`)
+				SetGeminiFunctionResponseRawDoc(doc, "functionResponse.response", tt.rawJSON)
+				resp := ojson.GetBytesNoCopy(doc.Bytes(), "functionResponse.response")
+				if !resp.IsObject() || resp.Raw != tt.wantRaw {
+					t.Fatalf("functionResponse.response = %s, want %s", resp.Raw, tt.wantRaw)
+				}
+			})
+		}
+	})
+
+	t.Run("does not wrap when path targets child field", func(t *testing.T) {
+		doc := ojson.NewDocString(`{"functionResponse":{"name":"test","response":{}}}`)
+		SetGeminiFunctionResponseResultDoc(doc, "functionResponse.response.result", ojson.Parse(`"plain"`))
+		got := ojson.GetBytesNoCopy(doc.Bytes(), "functionResponse.response")
+		if got.Raw != `{"result":"plain"}` {
+			t.Fatalf("functionResponse.response = %s, want %s", got.Raw, `{"result":"plain"}`)
+		}
+	})
+
+	t.Run("raw wrapper preserves existing child-field behavior on invalid JSON", func(t *testing.T) {
+		doc := ojson.NewDocString(`{"functionResponse":{"name":"test","response":{}}}`)
+		SetGeminiFunctionResponseRawDoc(doc, "functionResponse.response.result", "plain text")
+		got := ojson.GetBytesNoCopy(doc.Bytes(), "functionResponse.response")
+		if got.Raw != `{"result":""}` {
+			t.Fatalf("functionResponse.response = %s, want %s", got.Raw, `{"result":""}`)
+		}
+	})
+}
+
+func TestNormalizeGeminiFunctionResponsePart(t *testing.T) {
+	tests := []struct {
+		name    string
+		partRaw string
+		wantRaw string
+	}{
+		{
+			name:    "valid object preserved verbatim",
+			partRaw: `{"functionResponse":{"name":"lookup","id":"call_1","response":{"ok":true}},"thoughtSignature":"sig_1"}`,
+			wantRaw: `{"ok":true}`,
+		},
+		{
+			name:    "string response wrapped under result",
+			partRaw: `{"functionResponse":{"name":"lookup","id":"call_1","response":"plain output"},"thoughtSignature":"sig_1"}`,
+			wantRaw: `{"result":"plain output"}`,
+		},
+		{
+			name:    "array response wrapped under result",
+			partRaw: `{"functionResponse":{"name":"lookup","id":"call_1","response":[1,2]},"thoughtSignature":"sig_1"}`,
+			wantRaw: `{"result":[1,2]}`,
+		},
+		{
+			name:    "missing response wrapped as empty result",
+			partRaw: `{"functionResponse":{"name":"lookup","id":"call_1"},"thoughtSignature":"sig_1"}`,
+			wantRaw: `{"result":""}`,
+		},
+		{
+			name:    "object with JSON schema $ref stringified cleanly under result",
+			partRaw: `{"functionResponse":{"name":"lookup","id":"call_1","response":{"schema":{"$ref":"#/defs/A"}}},"thoughtSignature":"sig_1"}`,
+			wantRaw: `{"result":"{\"schema\":{\"$ref\":\"#/defs/A\"}}"}`,
+		},
+		{
+			name:    "valid multimodal media $ref matching functionResponse.parts displayName preserved",
+			partRaw: `{"functionResponse":{"name":"read_chart","id":"call_1","response":{"image_ref":{"$ref":"plot.png"}},"parts":[{"inlineData":{"mimeType":"image/png","data":"AA==","displayName":"plot.png"}}]},"thoughtSignature":"sig_1"}`,
+			wantRaw: `{"image_ref":{"$ref":"plot.png"}}`,
+		},
+		{
+			name:    "unmatched $ref with unrelated functionResponse.parts still stringified",
+			partRaw: `{"functionResponse":{"name":"read_chart","id":"call_1","response":{"image_ref":{"$ref":"other.png"}},"parts":[{"inlineData":{"mimeType":"image/png","data":"AA==","displayName":"plot.png"}}]},"thoughtSignature":"sig_1"}`,
+			wantRaw: `{"result":"{\"image_ref\":{\"$ref\":\"other.png\"}}"}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			updated := NormalizeGeminiFunctionResponsePart(ojson.Parse(tt.partRaw))
+			resp := ojson.GetBytesNoCopy(updated, "functionResponse.response")
+			if !resp.Exists() || !resp.IsObject() {
+				t.Fatalf("functionResponse.response = %s (type=%s), want JSON object", resp.Raw, resp.Type)
+			}
+			if resp.Raw != tt.wantRaw {
+				t.Fatalf("functionResponse.response = %s, want %s", resp.Raw, tt.wantRaw)
+			}
+			if got := ojson.GetBytesNoCopy(updated, "thoughtSignature").String(); got != "sig_1" {
+				t.Fatalf("thoughtSignature = %q, want sig_1", got)
+			}
+		})
+	}
+}
+
+func TestSetGeminiFunctionCallArgsDoc(t *testing.T) {
+	// Nil doc must be a safe no-op.
+	SetGeminiFunctionCallArgsDoc(nil, "functionCall.args", ojson.Parse(`{"a":1}`))
+
+	tests := []struct {
+		name    string
+		value   ojson.Result
+		wantRaw string
+	}{
+		{
+			name:    "valid object preserved",
+			value:   ojson.Parse(`{"city":"Tokyo","count":2}`),
+			wantRaw: `{"city":"Tokyo","count":2}`,
+		},
+		{
+			name:    "JSON-encoded object string unwrapped",
+			value:   ojson.Parse(`" {\"city\":\"Tokyo\"} "`),
+			wantRaw: `{"city":"Tokyo"}`,
+		},
+		{
+			name:    "JSON-encoded array string falls back to empty object",
+			value:   ojson.Parse(`"[1,2]"`),
+			wantRaw: `{}`,
+		},
+		{
+			name:    "JSON-encoded scalar string falls back to empty object",
+			value:   ojson.Parse(`"123"`),
+			wantRaw: `{}`,
+		},
+		{
+			name:    "JSON-encoded null string falls back to empty object",
+			value:   ojson.Parse(`"null"`),
+			wantRaw: `{}`,
+		},
+		{
+			name:    "empty string falls back to empty object",
+			value:   ojson.Parse(`""`),
+			wantRaw: `{}`,
+		},
+		{
+			name:    "invalid JSON string falls back to empty object",
+			value:   ojson.Parse(`"{bad"`),
+			wantRaw: `{}`,
+		},
+		{
+			name:    "null falls back to empty object",
+			value:   ojson.Parse(`null`),
+			wantRaw: `{}`,
+		},
+		{
+			name:    "array falls back to empty object",
+			value:   ojson.Parse(`[1,2]`),
+			wantRaw: `{}`,
+		},
+		{
+			name:    "number falls back to empty object",
+			value:   ojson.Parse(`42`),
+			wantRaw: `{}`,
+		},
+		{
+			name:    "boolean falls back to empty object",
+			value:   ojson.Parse(`true`),
+			wantRaw: `{}`,
+		},
+		{
+			name:    "missing value falls back to empty object",
+			value:   ojson.Result{},
+			wantRaw: `{}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc := ojson.NewDocString(`{"functionCall":{"name":"fn","args":{}}}`)
+			SetGeminiFunctionCallArgsDoc(doc, "functionCall.args", tt.value)
+			args := ojson.GetBytesNoCopy(doc.Bytes(), "functionCall.args")
+			if !args.Exists() || !args.IsObject() {
+				t.Fatalf("functionCall.args = %s (type=%s), want JSON object", args.Raw, args.Type)
+			}
+			if args.Raw != tt.wantRaw {
+				t.Fatalf("functionCall.args = %s, want %s", args.Raw, tt.wantRaw)
+			}
+		})
+	}
+}
+
+func TestAlignGeminiFunctionResponses(t *testing.T) {
+	t.Run("aligns_out_of_order_responses_preserving_non_response_parts", func(t *testing.T) {
+		contents := [][]byte{
+			[]byte(`{"role":"model","parts":[{"functionCall":{"id":"call_bash","name":"Bash","args":{}}},{"functionCall":{"id":"call_read","name":"Read","args":{}}}]}`),
+			[]byte(`{"role":"user","parts":[{"text":"reminder"},{"functionResponse":{"id":"call_read","name":"Read","response":{"result":"r2"}}},{"functionResponse":{"id":"call_bash","name":"Bash","response":{"result":"r1"}}}]}`),
+		}
+		got := AlignGeminiFunctionResponses(contents)
+		parts := ojson.GetBytesNoCopy(got[1], "parts").Array()
+		if len(parts) != 3 {
+			t.Fatalf("parts len = %d, want 3; got=%s", len(parts), got[1])
+		}
+		if parts[0].Get("text").String() != "reminder" {
+			t.Fatalf("parts[0].text = %q, want reminder", parts[0].Get("text").String())
+		}
+		if parts[1].Get("functionResponse.id").String() != "call_bash" {
+			t.Fatalf("parts[1].functionResponse.id = %q, want call_bash", parts[1].Get("functionResponse.id").String())
+		}
+		if parts[2].Get("functionResponse.id").String() != "call_read" {
+			t.Fatalf("parts[2].functionResponse.id = %q, want call_read", parts[2].Get("functionResponse.id").String())
+		}
+	})
+
+	t.Run("reuses_slice_when_already_aligned", func(t *testing.T) {
+		contents := [][]byte{
+			[]byte(`{"role":"model","parts":[{"functionCall":{"id":"call_1","name":"Bash","args":{}}},{"functionCall":{"id":"call_2","name":"Read","args":{}}}]}`),
+			[]byte(`{"role":"user","parts":[{"functionResponse":{"id":"call_1","name":"Bash","response":{"result":"r1"}}},{"functionResponse":{"id":"call_2","name":"Read","response":{"result":"r2"}}}]}`),
+		}
+		got := AlignGeminiFunctionResponses(contents)
+		if &got[0] != &contents[0] {
+			t.Fatal("expected already-aligned contents slice to be reused without copying")
+		}
+	})
+
+	t.Run("leaves_incomplete_responses_unchanged", func(t *testing.T) {
+		contents := [][]byte{
+			[]byte(`{"role":"model","parts":[{"functionCall":{"id":"call_1","name":"Bash","args":{}}},{"functionCall":{"id":"call_2","name":"Read","args":{}}}]}`),
+			[]byte(`{"role":"user","parts":[{"functionResponse":{"id":"call_2","name":"Read","response":{"result":"r2"}}}]}`),
+		}
+		got := AlignGeminiFunctionResponses(contents)
+		if &got[0] != &contents[0] {
+			t.Fatal("expected incomplete response turn to be left unchanged")
+		}
+	})
+}
+
+func BenchmarkAlignGeminiFunctionResponsesAlreadyAligned(b *testing.B) {
+	contents := [][]byte{
+		[]byte(`{"role":"user","parts":[{"text":"run tools"}]}`),
+		[]byte(`{"role":"model","parts":[{"functionCall":{"id":"call_1","name":"Bash","args":{"cmd":"ls"}}},{"functionCall":{"id":"call_2","name":"Read","args":{"path":"a.go"}}}]}`),
+		[]byte(`{"role":"user","parts":[{"functionResponse":{"id":"call_1","name":"Bash","response":{"result":"ok"}}},{"functionResponse":{"id":"call_2","name":"Read","response":{"result":"file"}}}]}`),
+		[]byte(`{"role":"model","parts":[{"functionCall":{"id":"call_3","name":"Read","args":{"path":"big.bin"}}}]}`),
+		[]byte(`{"role":"user","parts":[{"functionResponse":{"id":"call_3","name":"Read","response":{"result":"` + strings.Repeat("x", 64*1024) + `"}}}]}`),
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = AlignGeminiFunctionResponses(contents)
+	}
 }
