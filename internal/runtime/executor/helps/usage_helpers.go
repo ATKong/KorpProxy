@@ -19,12 +19,14 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -32,6 +34,7 @@ type UsageReporter struct {
 	requestID            string
 	traceID              string
 	selectionID          string
+	homeSelection        *usage.HomeSelection
 	provider             string
 	baseURL              string
 	executorType         string
@@ -41,6 +44,7 @@ type UsageReporter struct {
 	authIndex            string
 	authMu               sync.RWMutex
 	accessTokenHash      string
+	requestScopedRules   []internalconfig.RequestScopedErrorRule
 	authType             string
 	apiKey               string
 	accessProvider       string
@@ -54,6 +58,7 @@ type UsageReporter struct {
 	generate             bool
 	stream               bool
 	requestedAt          time.Time
+	completedAt          time.Time
 	ttftMu               sync.RWMutex
 	ttft                 time.Duration
 	firstPacketDuration  time.Duration
@@ -131,6 +136,7 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 		requestID:       uuid.NewString(),
 		traceID:         traceID,
 		selectionID:     usage.SelectionIDFromContext(ctx),
+		homeSelection:   usage.HomeSelectionFromContext(ctx),
 		provider:        provider,
 		baseURL:         baseURL,
 		model:           model,
@@ -152,8 +158,29 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 		reporter.authID = auth.ID
 		reporter.authIndex = auth.EnsureIndex()
 		reporter.accessTokenHash = authAccessTokenSHA256(auth)
+		reporter.requestScopedRules = cliproxyauth.ResolveRequestScopedErrorRules(auth, cliproxyauth.RequestScopedErrorConfigFromContext(ctx))
 	}
 	return reporter
+}
+
+// SetAttemptModel changes the usage model to the actual scheduling target while
+// preserving the caller alias. Call only before publishing or starting a stream.
+func (r *UsageReporter) SetAttemptModel(model string) {
+	if r != nil {
+		r.model = model
+	}
+}
+
+// MarkAdditionalHomeUsage marks this phase as part of an already counted execution.
+func (r *UsageReporter) MarkAdditionalHomeUsage() {
+	if r.homeSelection != nil {
+		r.homeSelection.Additional = true
+	}
+}
+
+// MarkUpstreamComplete captures the phase latency before a buffered response is processed.
+func (r *UsageReporter) MarkUpstreamComplete() {
+	r.completedAt = time.Now()
 }
 
 // SetStream records whether the request was executed in streaming mode.
@@ -162,6 +189,40 @@ func (r *UsageReporter) SetStream(stream bool) {
 		return
 	}
 	r.stream = stream
+}
+
+// PluginExecutorType returns the canonical usage executor label for a plugin ID.
+func PluginExecutorType(pluginID string) string {
+	if id := strings.TrimSpace(pluginID); id != "" {
+		return "plugin:" + id
+	}
+	return ""
+}
+
+// ApplyPluginExecutorAttribution populates executorType and optional upstream credential
+// attribution fields for direct plugin executor dispatches and auth-backed plugin executors.
+// Already-populated AuthIndex and AuthType values (e.g. from coreauth.Auth) are preserved.
+func (r *UsageReporter) ApplyPluginExecutorAttribution(executorPluginID string, attr *pluginapi.UsageAttribution) {
+	if r == nil {
+		return
+	}
+	if r.executorType == "" {
+		if executorType := PluginExecutorType(executorPluginID); executorType != "" {
+			r.executorType = executorType
+		}
+	}
+	if attr == nil {
+		return
+	}
+	if v := strings.TrimSpace(attr.AuthIndex); v != "" && r.authIndex == "" {
+		r.authIndex = v
+	}
+	if v := strings.TrimSpace(attr.AuthType); v != "" && r.authType == "" {
+		r.authType = v
+	}
+	if v := strings.TrimSpace(attr.Source); v != "" {
+		r.source = v
+	}
 }
 
 // SetSessionHierarchy sets the explicit session and parent session identifiers.
@@ -187,7 +248,7 @@ func isHierarchyParent(primary, parent string) bool {
 	idx1 := strings.Index(primary, ":")
 	idx2 := strings.Index(parent, ":")
 	if idx1 > 0 && idx2 > 0 && primary[:idx1] == parent[:idx2] {
-		return true
+		return primary[:idx1] != "msg"
 	}
 	if idx1 == -1 && idx2 == -1 {
 		return true
@@ -200,9 +261,25 @@ func (r *UsageReporter) UpdateAccessTokenFingerprint(auth *cliproxyauth.Auth) {
 	if r == nil {
 		return
 	}
+	var updatedRules []internalconfig.RequestScopedErrorRule
+	if auth != nil {
+		updatedRules = cliproxyauth.ResolveRequestScopedErrorRules(auth, nil)
+	}
 	r.authMu.Lock()
 	r.accessTokenHash = authAccessTokenSHA256(auth)
+	if len(updatedRules) > 0 {
+		r.requestScopedRules = updatedRules
+	}
 	r.authMu.Unlock()
+}
+
+func (r *UsageReporter) requestScopedErrorRules() []internalconfig.RequestScopedErrorRule {
+	if r == nil {
+		return nil
+	}
+	r.authMu.RLock()
+	defer r.authMu.RUnlock()
+	return r.requestScopedRules
 }
 
 func (r *UsageReporter) accessTokenFingerprint() string {
@@ -326,9 +403,18 @@ func (r *UsageReporter) ResponseModel() string {
 	return r.responseModel
 }
 
+type usageExecutorTypeProvider interface {
+	UsageExecutorType() string
+}
+
 func ExecutorTypeName(executor any) string {
 	if executor == nil {
 		return ""
+	}
+	if custom, ok := executor.(usageExecutorTypeProvider); ok && custom != nil {
+		if name := strings.TrimSpace(custom.UsageExecutorType()); name != "" {
+			return name
+		}
 	}
 	executorType := reflect.TypeOf(executor)
 	for executorType.Kind() == reflect.Pointer {
@@ -542,15 +628,22 @@ func (r *UsageReporter) buildAdditionalModelRecord(model string, detail usage.De
 	}
 	rec := r.buildRecordForModel(model, detail, false, usage.Failure{})
 	rec.RequestID = uuid.NewString()
+	if rec.HomeSelection != nil {
+		// Split billing details do not represent another scheduled request.
+		// Mark them separately without changing the primary usage metadata.
+		selection := *rec.HomeSelection
+		selection.Additional = true
+		rec.HomeSelection = &selection
+	}
 	return rec, true
 }
 
 func (r *UsageReporter) PublishFailure(ctx context.Context, errs ...error) {
-	r.publishWithOutcome(ctx, usage.Detail{}, true, failFromErrors(errs...))
+	r.publishWithOutcome(ctx, usage.Detail{}, true, r.failFromErrors(ctx, errs...))
 }
 
 func (r *UsageReporter) PublishFailureWithDetail(ctx context.Context, detail usage.Detail, errs ...error) {
-	r.publishWithOutcome(ctx, detail, true, failFromErrors(errs...))
+	r.publishWithOutcome(ctx, detail, true, r.failFromErrors(ctx, errs...))
 }
 
 func (r *UsageReporter) TrackFailure(ctx context.Context, errPtr *error) {
@@ -680,6 +773,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		RequestID:            r.requestID,
 		TraceID:              r.traceID,
 		SelectionID:          r.selectionID,
+		HomeSelection:        r.homeSelection,
 		Provider:             r.provider,
 		BaseURL:              r.baseURL,
 		ExecutorType:         r.executorType,
@@ -711,7 +805,15 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 	}
 }
 
+func (r *UsageReporter) failFromErrors(_ context.Context, errs ...error) usage.Failure {
+	return failFromErrorsWithRules(r.requestScopedErrorRules(), errs...)
+}
+
 func failFromErrors(errs ...error) usage.Failure {
+	return failFromErrorsWithRules(nil, errs...)
+}
+
+func failFromErrorsWithRules(rules []internalconfig.RequestScopedErrorRule, errs ...error) usage.Failure {
 	for _, err := range errs {
 		if err == nil {
 			continue
@@ -732,6 +834,12 @@ func failFromErrors(errs ...error) usage.Failure {
 		}
 		if truncatedErr, ok := errors.AsType[cliproxyexecutor.StreamTruncatedError](err); ok && truncatedErr != nil && truncatedErr.IsStreamTruncated() {
 			fail.Code = usage.FailureStreamTruncatedCode
+		} else if action, okAction := cliproxyauth.MatchRequestScopedErrorRules(rules, err); okAction {
+			if action == cliproxyauth.RequestScopedActionStop || action == cliproxyauth.RequestScopedActionContinue {
+				fail.Code = usage.FailureRequestScopedCode
+			} else if action == cliproxyauth.RequestScopedActionStopAndCooldown || action == cliproxyauth.RequestScopedActionContinueAndCooldown {
+				fail.Code = usage.FailureForceCooldownCode
+			}
 		} else if requestErr, ok := errors.AsType[cliproxyexecutor.RequestScopedError](err); ok && requestErr != nil && requestErr.IsRequestScoped() {
 			fail.Code = usage.FailureRequestScopedCode
 		}
@@ -744,7 +852,11 @@ func (r *UsageReporter) latency() time.Duration {
 	if r == nil || r.requestedAt.IsZero() {
 		return 0
 	}
-	latency := time.Since(r.requestedAt)
+	completedAt := r.completedAt
+	if completedAt.IsZero() {
+		completedAt = time.Now()
+	}
+	latency := completedAt.Sub(r.requestedAt)
 	if latency < 0 {
 		return 0
 	}
@@ -1343,7 +1455,7 @@ func (b *StreamUsageBuffer) ObserveClaudeStream(line []byte) {
 		return
 	}
 	payload := jsonPayload(line)
-	if b.responseModel == "" && len(payload) > 0 {
+	if len(payload) > 0 {
 		if model, _ := extractClaudeResponseModelEvent(payload); model != "" {
 			b.responseModel = model
 		}
@@ -3919,12 +4031,15 @@ func ParseAntigravityStreamUsage(line []byte) (usage.Detail, bool) {
 		return usage.Detail{}, false
 	}
 	hasCamel := bytes.Contains(payload, geminiUsageMetaMarker)
-	hasSnake := !hasCamel && bytes.Contains(payload, geminiUsageMetaSnakeMarker)
+	hasSnake := bytes.Contains(payload, geminiUsageMetaSnakeMarker)
 	if (!hasCamel && !hasSnake) || !ojson.ValidBytes(payload) {
 		return usage.Detail{}, false
 	}
 	root := util.ParseGJSONBytesNoCopy(payload)
 	node := root.Get("response.usageMetadata")
+	if !node.Exists() && hasSnake {
+		node = root.Get("response.usage_metadata")
+	}
 	if !node.Exists() && hasCamel {
 		node = root.Get("usageMetadata")
 	}
@@ -4027,11 +4142,11 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 
 	root := util.ParseGJSONBytesNoCopy(jsonBytes)
 	var (
-		finishReason string
-		topUsage     ojson.Result
-		respUsage    ojson.Result
-		topUsageKey  ojson.Result
-		respUsageKey ojson.Result
+		hasTerminalFinish bool
+		topUsage          ojson.Result
+		respUsage         ojson.Result
+		topUsageKey       ojson.Result
+		respUsageKey      ojson.Result
 	)
 	root.ForEach(func(key, val ojson.Result) bool {
 		switch key.String() {
@@ -4039,8 +4154,8 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 			topUsage = val
 			topUsageKey = key
 		case "candidates":
-			if finishReason == "" && val.IsArray() {
-				finishReason = strings.TrimSpace(val.Get("0.finishReason").String())
+			if !hasTerminalFinish && antigravityCandidatesHaveTerminalFinishReason(val) {
+				hasTerminalFinish = true
 			}
 		case "response":
 			if val.IsObject() {
@@ -4050,8 +4165,8 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 						respUsage = rv
 						respUsageKey = rk
 					case "candidates":
-						if finishReason == "" && rv.IsArray() {
-							finishReason = strings.TrimSpace(rv.Get("0.finishReason").String())
+						if !hasTerminalFinish && antigravityCandidatesHaveTerminalFinishReason(rv) {
+							hasTerminalFinish = true
 						}
 					}
 					return true
@@ -4061,7 +4176,7 @@ func StripUsageMetadataFromJSON(rawJSON []byte) ([]byte, bool) {
 		return true
 	})
 
-	if finishReason != "" || (!topUsage.Exists() && !respUsage.Exists()) {
+	if hasTerminalFinish || (!topUsage.Exists() && !respUsage.Exists()) {
 		return rawJSON, false
 	}
 
@@ -4114,18 +4229,16 @@ func hasUsageMetadata(jsonBytes []byte) bool {
 	return false
 }
 
-var finishReasonMarker = []byte(`"finishReason"`)
+var (
+	finishReasonMarker      = []byte(`"finishReason"`)
+	finishReasonSnakeMarker = []byte(`"finish_reason"`)
+)
 
 func isStopChunkWithoutUsage(jsonBytes []byte) bool {
-	if len(jsonBytes) == 0 || !bytes.Contains(jsonBytes, finishReasonMarker) || bytes.Contains(jsonBytes, geminiUsageMetaMarker) || !ojson.ValidBytes(jsonBytes) {
+	if len(jsonBytes) == 0 || (!bytes.Contains(jsonBytes, finishReasonMarker) && !bytes.Contains(jsonBytes, finishReasonSnakeMarker)) || bytes.Contains(jsonBytes, geminiUsageMetaMarker) || !ojson.ValidBytes(jsonBytes) {
 		return false
 	}
-	finishReason := ojson.GetBytesNoCopy(jsonBytes, "candidates.0.finishReason")
-	if !finishReason.Exists() {
-		finishReason = ojson.GetBytesNoCopy(jsonBytes, "response.candidates.0.finishReason")
-	}
-	trimmed := strings.TrimSpace(finishReason.String())
-	if !finishReason.Exists() || trimmed == "" {
+	if !HasTerminalAntigravityFinishReason(jsonBytes) {
 		return false
 	}
 	return !hasUsageMetadata(jsonBytes)
