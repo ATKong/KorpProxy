@@ -2,6 +2,7 @@ package cliproxy
 
 import (
 	"context"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"strings"
 
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -10,6 +11,7 @@ import (
 // antigravityModelRefreshRequest captures publication ownership at admission.
 // A queued successor must not adopt a later epoch from an external publisher.
 type antigravityModelRefreshRequest struct {
+	onDemand      bool
 	ctx           context.Context
 	auth          *coreauth.Auth
 	provider      string
@@ -25,11 +27,76 @@ type antigravityHintPersistRequest struct {
 	cancel   context.CancelFunc
 }
 
+// ensureLazyAntigravityCatalog performs ordinary fenced catalog discovery on actual model demand.
+// Only a verified upstream catalog may publish a route, including dynamically assigned model names.
+func (s *Service) ensureLazyAntigravityCatalog(ctx context.Context, model string) {
+	if s == nil || s.coreManager == nil || ctx == nil || ctx.Err() != nil || pluginHostHasAuthModelProvider(s.pluginHost, "antigravity") {
+		return
+	}
+	s.cfgMu.RLock()
+	cfg := s.cfg
+	s.cfgMu.RUnlock()
+	if cfg == nil || cfg.Home.Enabled || cfg.Antigravity.RefreshMode != "lazy" {
+		return
+	}
+	model = strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
+	if model == "" {
+		return
+	}
+	now := antigravityNowFunc()
+	for _, a := range s.coreManager.List() {
+		if ctx.Err() != nil {
+			return
+		}
+		if a == nil || !strings.EqualFold(a.Provider, "antigravity") || isAntigravityAuthDisabled(a) || a.RequiresSignIn || coreauth.HasUnauthorizedAuthFailure(a) || coreauth.HasAntigravityTOSViolation(a) || isAntigravityTokenTerminallySuppressed(a) || coreauth.IsLazyAntigravityCatalogAuthExcluded(ctx, a.ID) || !s.coreManager.IsAuthAvailableForLazyCatalogDiscovery(a, model, now) {
+			continue
+		}
+		reg := GlobalModelRegistry()
+		if !reg.ClientSupportsModel(a.ID, model) {
+			// A current published catalog is authoritative even for a negative lookup. On cold
+			// start, an unrecognized name can still be supplied by the upstream dynamic catalog.
+			key := s.antigravityCapabilityKey(a)
+			epoch := reg.ClientRegistrationEpoch(a.ID)
+			antigravityCapabilityMu.RLock()
+			entry := antigravityCapabilityCache[key]
+			published := entry.hints.ModelIDs != nil && entry.appliedEpoch == epoch && entry.appliedRevision == entry.hints.revision && now.Before(entry.expiresAt)
+			antigravityCapabilityMu.RUnlock()
+			if published {
+				continue
+			}
+		}
+		if !a.HasValidAccessToken(now) {
+			updated, errRefresh := s.coreManager.RefreshExpiredAntigravityForDiscovery(ctx, a)
+			if errRefresh != nil || updated == nil {
+				continue
+			}
+			a = updated
+			if !s.coreManager.IsAuthAvailableForLazyCatalogDiscovery(a, model, now) {
+				continue
+			}
+		}
+		if shouldSkipAntigravityModelProbe(a, now) {
+			continue
+		}
+		s.executeAntigravityModelRefresh(&antigravityModelRefreshRequest{onDemand: true, ctx: ctx, auth: a, provider: "antigravity", registryEpoch: reg.ClientRegistrationEpoch(a.ID)})
+		if reg.ClientSupportsModel(a.ID, model) {
+			latest, exists := s.coreManager.GetByID(a.ID)
+			if !exists || latest == nil {
+				continue
+			}
+			checkNow := antigravityNowFunc()
+			if latest.HasValidAccessToken(checkNow) && s.coreManager.IsAuthAvailableForLazyCatalogDiscovery(latest, model, checkNow) {
+				return
+			}
+		}
+	}
+}
+
 // queueAntigravityModelRefresh coalesces registration and periodic probes into
 // one worker per account. Repeated updates replace a single queued successor,
 // rather than accumulating singleflight followers while an upstream is stalled.
 func (s *Service) queueAntigravityModelRefresh(ctx context.Context, auth *coreauth.Auth, provider string) {
-	if s == nil || auth == nil || auth.ID == "" || auth.Disabled || s.antigravityHomeEnabled() {
+	if s == nil || auth == nil || auth.ID == "" || shouldSkipAntigravityModelProbe(auth, antigravityNowFunc()) || s.antigravityHomeEnabled() {
 		return
 	}
 	if ctx == nil {
@@ -39,6 +106,10 @@ func (s *Service) queueAntigravityModelRefresh(ctx context.Context, auth *coreau
 		return
 	}
 	s.cfgMu.RLock()
+	if s.cfg != nil && s.cfg.Antigravity.RefreshMode == "lazy" {
+		s.cfgMu.RUnlock()
+		return
+	}
 	lifetime := s.antigravityContext
 	s.cfgMu.RUnlock()
 	if lifetime != nil && lifetime.Err() != nil {
@@ -101,6 +172,10 @@ func (s *Service) executeAntigravityModelRefresh(request *antigravityModelRefres
 	probeCtx, cancel := context.WithCancel(request.ctx)
 	defer cancel()
 	s.cfgMu.RLock()
+	if !request.onDemand && s.cfg != nil && s.cfg.Antigravity.RefreshMode == "lazy" {
+		s.cfgMu.RUnlock()
+		return
+	}
 	lifetime := s.antigravityContext
 	s.cfgMu.RUnlock()
 	if lifetime != nil {
@@ -110,9 +185,13 @@ func (s *Service) executeAntigravityModelRefresh(request *antigravityModelRefres
 			return
 		}
 	}
+	s.checkSeededAntigravityModelEnums(probeCtx, request.auth)
 	expectedKey, hints := s.probeAndRegisterAntigravityModels(probeCtx, request.auth, request.provider, request.auth.RegistrationEpoch, request.registryEpoch)
 	if hints.ModelIDs != nil {
-		s.queueAntigravityHintPersistence(request.ctx, request.auth, expectedKey, antigravityModelBaseURLs(request.auth)[0], hints)
+		s.publishAntigravityModelEnums(probeCtx, request.auth, expectedKey, hints.revision)
+	}
+	if hints.canPersistCatalog() {
+		s.queueAntigravityHintPersistence(request.ctx, request.auth, expectedKey, effectiveAntigravityV1InternalEndpoint(request.auth), hints)
 	}
 }
 
@@ -216,7 +295,7 @@ func (s *Service) antigravityAccountProbeCurrent(probe *antigravityAccountProbe)
 		}
 	}
 	token, _ := current.Metadata["access_token"].(string)
-	return !current.Disabled && current.Status != coreauth.StatusDisabled &&
+	return !shouldSkipAntigravityModelProbe(current, antigravityNowFunc()) &&
 		antigravityAuthModelSettingsEqual(current, probe.auth) &&
 		s.antigravityCapabilityKey(current) == probe.routeKey && strings.TrimSpace(token) == probe.token
 }
@@ -225,7 +304,7 @@ func (s *Service) antigravityAccountProbeCurrent(probe *antigravityAccountProbe)
 // joining this same map, so deletion cannot slip between validation and tracking.
 // Empty authID invalidates stale probes across all accounts after config changes.
 func (s *Service) queueAntigravityHintPersistence(ctx context.Context, auth *coreauth.Auth, expectedKey, endpoint string, hints antigravityModelCapabilityHints) {
-	if s == nil || s.coreManager == nil || auth == nil || auth.ID == "" || auth.Disabled || expectedKey == "" || hints.ModelIDs == nil || hints.revision == 0 || s.antigravityHomeEnabled() {
+	if s == nil || s.coreManager == nil || auth == nil || auth.ID == "" || isAntigravityAuthDisabled(auth) || expectedKey == "" || !hints.canPersistCatalog() || hints.revision == 0 || s.antigravityHomeEnabled() {
 		return
 	}
 	if ctx == nil {
@@ -242,7 +321,7 @@ func (s *Service) queueAntigravityHintPersistence(ctx context.Context, auth *cor
 	}
 	antigravityCapabilityMu.RLock()
 	entry := antigravityCapabilityCache[expectedKey]
-	stale := entry.hints.ModelIDs == nil || entry.hints.revision != hints.revision || entry.persistedRevision >= hints.revision
+	stale := !entry.hints.canPersistCatalog() || entry.hints.revision != hints.revision || entry.persistedRevision >= hints.revision
 	antigravityCapabilityMu.RUnlock()
 	if stale {
 		return
