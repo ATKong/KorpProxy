@@ -3,9 +3,7 @@ package openai
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"github.com/MoeForge/moego/base64"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -13,6 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -770,12 +771,32 @@ func parseBoolField(raw string, fallback bool) bool {
 	}
 }
 
+func (h *OpenAIAPIHandler) globalDisableImageGenerationAll() bool {
+	if h == nil {
+		return false
+	}
+	cfg := h.CurrentConfig()
+	return cfg != nil && cfg.DisableImageGeneration == internalconfig.DisableImageGenerationAll
+}
+
+func (h *OpenAIAPIHandler) imagesEndpointDisabledForAllCredentials() bool {
+	if !h.globalDisableImageGenerationAll() {
+		return false
+	}
+	if h.AuthManager != nil && h.AuthManager.HasImageGenerationEnabledOverride() {
+		return false
+	}
+	return true
+}
+
+func (h *OpenAIAPIHandler) withImageGenerationEligibility(ctx context.Context) context.Context {
+	return handlers.WithImageGenerationEligibility(ctx, h.globalDisableImageGenerationAll())
+}
+
 func (h *OpenAIAPIHandler) ImagesGenerations(c *gin.Context) {
-	if h != nil {
-		if cfg := h.CurrentConfig(); cfg != nil && cfg.DisableImageGeneration == internalconfig.DisableImageGenerationAll {
-			c.AbortWithStatus(http.StatusNotFound)
-			return
-		}
+	if h.imagesEndpointDisabledForAllCredentials() {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
 	}
 
 	rawJSON, err := handlers.ReadRequestBody(c)
@@ -878,11 +899,9 @@ func (h *OpenAIAPIHandler) ImagesGenerations(c *gin.Context) {
 }
 
 func (h *OpenAIAPIHandler) ImagesEdits(c *gin.Context) {
-	if h != nil {
-		if cfg := h.CurrentConfig(); cfg != nil && cfg.DisableImageGeneration == internalconfig.DisableImageGenerationAll {
-			c.AbortWithStatus(http.StatusNotFound)
-			return
-		}
+	if h.imagesEndpointDisabledForAllCredentials() {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
 	}
 
 	contentType := strings.ToLower(strings.TrimSpace(c.GetHeader("Content-Type")))
@@ -1351,6 +1370,7 @@ func (h *OpenAIAPIHandler) collectRoutedImages(c *gin.Context, imageReq []byte, 
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
 	cliCtx = handlers.WithDisallowFreeAuth(cliCtx)
+	cliCtx = h.withImageGenerationEligibility(cliCtx)
 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
 
 	model := strings.TrimSpace(imageModel)
@@ -1385,6 +1405,7 @@ func (h *OpenAIAPIHandler) streamRoutedImages(c *gin.Context, imageReq []byte, i
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
 	cliCtx = handlers.WithDisallowFreeAuth(cliCtx)
+	cliCtx = h.withImageGenerationEligibility(cliCtx)
 	model := strings.TrimSpace(imageModel)
 	execution, streamStarted, canceled := h.waitImagesStreamExecution(c, flusher, cliCancel, func() imagesStreamExecutionResult {
 		dataChan, upstreamHeaders, errChan := h.ExecuteImageStreamWithAuthManager(cliCtx, xaiImagesHandlerType, model, imageReq, "")
@@ -1547,6 +1568,7 @@ func (h *OpenAIAPIHandler) streamOpenAICompatImages(c *gin.Context, compatReq []
 	}
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	cliCtx = h.withImageGenerationEligibility(cliCtx)
 	model := strings.TrimSpace(imageModel)
 	execution, streamStarted, canceled := h.waitImagesStreamExecution(c, flusher, cliCancel, func() imagesStreamExecutionResult {
 		dataChan, upstreamHeaders, errChan := h.ExecuteImageStreamWithAuthManager(cliCtx, xaiImagesHandlerType, model, compatReq, "")
@@ -1663,6 +1685,7 @@ func (h *OpenAIAPIHandler) collectImagesWithModelAndOriginal(c *gin.Context, ima
 	c.Header("Content-Type", "application/json")
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	cliCtx = h.withImageGenerationEligibility(cliCtx)
 	if len(originalReq) > 0 {
 		cliCtx = handlers.WithOriginalRequest(cliCtx, originalReq)
 	}
@@ -1718,6 +1741,7 @@ func (h *OpenAIAPIHandler) streamImagesWithModel(c *gin.Context, imageReq []byte
 	}
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	cliCtx = h.withImageGenerationEligibility(cliCtx)
 	if len(originalReq) > 0 {
 		cliCtx = handlers.WithOriginalRequest(cliCtx, originalReq)
 	}
@@ -1825,6 +1849,7 @@ func (h *OpenAIAPIHandler) collectImagesFromResponses(c *gin.Context, responsesR
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
 	cliCtx = handlers.WithDisallowFreeAuth(cliCtx)
+	cliCtx = h.withImageGenerationEligibility(cliCtx)
 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
 
 	mainModel := strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(responsesReq, "model").String()))
@@ -1861,7 +1886,8 @@ func collectImagesFromResponsesStream(ctx context.Context, data <-chan []byte, e
 			return nil, false, &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: fmt.Errorf("invalid SSE data JSON")}
 		}
 		payloadType := ojson.GetBytesNoCopy(payload, "type").String()
-		if responsesSSEErrorEvent(payloadType) || responsesSSEErrorEvent(responsesSSEEventName(frame)) || responsesSSEPayloadHasError(payload) {
+		streamEvent := responsesSSEEventName(frame)
+		if responsesSSEErrorEvent(payloadType) || responsesSSEErrorEvent(streamEvent) || responsesSSEPayloadHasErrorForEvent(streamEvent, payload) {
 			return nil, false, responsesSSEPayloadErrorMessage(payload)
 		}
 		if payloadType != "response.completed" {
@@ -2019,6 +2045,7 @@ func (h *OpenAIAPIHandler) streamImagesFromResponses(c *gin.Context, responsesRe
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
 	cliCtx = handlers.WithDisallowFreeAuth(cliCtx)
+	cliCtx = h.withImageGenerationEligibility(cliCtx)
 	mainModel := strings.Clone(strings.TrimSpace(ojson.GetBytesNoCopy(responsesReq, "model").String()))
 	if mainModel == "" {
 		mainModel = defaultImagesMainModel
@@ -2135,7 +2162,8 @@ func (h *OpenAIAPIHandler) forwardImagesStream(ctx context.Context, c *gin.Conte
 			return true, &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: fmt.Errorf("invalid SSE data JSON")}
 		}
 		payloadType := ojson.GetBytesNoCopy(payload, "type").String()
-		if responsesSSEErrorEvent(payloadType) || responsesSSEErrorEvent(responsesSSEEventName(frame)) || responsesSSEPayloadHasError(payload) {
+		streamEvent := responsesSSEEventName(frame)
+		if responsesSSEErrorEvent(payloadType) || responsesSSEErrorEvent(streamEvent) || responsesSSEPayloadHasErrorForEvent(streamEvent, payload) {
 			return true, responsesSSEPayloadErrorMessage(payload)
 		}
 
