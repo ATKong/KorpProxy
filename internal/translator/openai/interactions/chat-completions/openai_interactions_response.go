@@ -74,7 +74,16 @@ func ConvertInteractionsResponseToOpenAINonStream(ctx context.Context, modelName
 				textBuilder.WriteString(text)
 			}
 		case "thought":
-			for _, text := range interactionsContentTextsForOpenAIChat(step.Get("content")) {
+			thoughtTexts := interactionsContentTextsForOpenAIChat(step.Get("summary"))
+			if len(thoughtTexts) == 0 {
+				thoughtTexts = interactionsContentTextsForOpenAIChat(step.Get("content"))
+			}
+			if len(thoughtTexts) == 0 {
+				if text := step.Get("text"); text.Type == ojson.String && text.String() != "" {
+					thoughtTexts = []string{text.String()}
+				}
+			}
+			for _, text := range thoughtTexts {
 				reasoningBuilder.WriteString(text)
 			}
 		case "function_call":
@@ -94,7 +103,9 @@ func ConvertInteractionsResponseToOpenAINonStream(ctx context.Context, modelName
 		translatorcommon.SetRawArrayItemsDoc(outDoc, "choices.0.message.tool_calls", toolCalls)
 	}
 	if sawToolCall {
-		_ = outDoc.Set("choices.0.message.content", nil)
+		if textBuilder.Len() == 0 {
+			_ = outDoc.Set("choices.0.message.content", nil)
+		}
 		_ = outDoc.Set("choices.0.finish_reason", "tool_calls")
 	}
 	status := firstNonEmpty(interaction.Get("status").String(), root.Get("status").String())
