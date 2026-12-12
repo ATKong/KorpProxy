@@ -30,7 +30,9 @@ type Record struct {
 	TraceID string
 	// SelectionID identifies the scheduler selection decision that produced this usage record when available.
 	SelectionID string
-	Provider    string
+	// HomeSelection carries deferred accounting for reused Home dispatches.
+	HomeSelection *HomeSelection
+	Provider      string
 	// BaseURL stores the configured upstream base URL when available.
 	BaseURL string
 	// ExecutorType stores the concrete executor type that handled the request.
@@ -88,6 +90,10 @@ const FailureStreamTruncatedCode = "stream_truncated"
 // the selected credential, including local capability validation failures.
 const FailureRequestScopedCode = "request_scoped"
 
+// FailureForceCooldownCode marks failures matched by a request-scoped error rule
+// configured with a cooldown action (stop-and-cooldown or continue-and-cooldown).
+const FailureForceCooldownCode = "force_cooldown"
+
 // Failure holds HTTP failure metadata for an upstream request attempt.
 type Failure struct {
 	StatusCode int
@@ -136,6 +142,7 @@ type Detail struct {
 	ToolUsageDetails         *ToolUsageDetails
 	Iterations               *[]IterationUsage
 	CostDetails              *CostDetails
+	Measurements             *[]Measurement
 	Speed                    string
 	InferenceGeo             string
 	UpstreamServiceTier      string
@@ -737,6 +744,9 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 			record.TraceID = trID
 		}
 	}
+	if record.HomeSelection == nil {
+		record.HomeSelection = HomeSelectionFromContext(ctx)
+	}
 	if strings.TrimSpace(record.SelectionID) == "" {
 		if selID := SelectionIDFromContext(ctx); selID != "" {
 			record.SelectionID = selID
@@ -760,6 +770,9 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 		}
 	}
 	ctx = WithCapturedIdentity(ctx, record.APIKey, record.AccessProvider, record.IsNativeKey)
+	if record.Detail.Measurements != nil {
+		record.Detail.Measurements = MeasurementsPtr(record.Detail.MeasurementSlice())
+	}
 	// ensure worker is running even if Start was not called explicitly
 	m.Start(context.Background())
 	m.mu.Lock()
@@ -802,7 +815,11 @@ func (m *Manager) dispatch(item queueItem) {
 		if plugin == nil {
 			continue
 		}
-		safeInvoke(plugin, item.ctx, item.record)
+		delivery := item.record
+		if delivery.Detail.Measurements != nil {
+			delivery.Detail.Measurements = MeasurementsPtr(delivery.Detail.MeasurementSlice())
+		}
+		safeInvoke(plugin, item.ctx, delivery)
 	}
 }
 
