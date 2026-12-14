@@ -1599,6 +1599,10 @@ func TestManager_RequestScopedErrorStopsCredentialFallbackWithoutSuspendingAuth(
 		HTTPStatus: http.StatusBadGateway,
 		Message:    `{"error":{"type":"invalid_request","code":"cyber_policy","message":"This content was flagged for possible cybersecurity risk."}}`,
 	}
+	bioPolicyErr := &Error{
+		HTTPStatus: http.StatusBadGateway,
+		Message:    `{"error":{"code":"bio_policy","message":"This content was flagged for possible biological risk.","param":null,"type":"invalid_request"},"sequence_number":7}`,
+	}
 	// A frame/payload that exceeds the upstream size limit fails identically on
 	// every credential, so it must not rotate or punish the pool.
 	tooLargeErr := &Error{
@@ -1643,6 +1647,7 @@ func TestManager_RequestScopedErrorStopsCredentialFallbackWithoutSuspendingAuth(
 		{name: "non-streaming bad request", err: badRequestErr, wantStatus: http.StatusBadRequest},
 		{name: "streaming bad request", stream: true, err: badRequestErr, wantStatus: http.StatusBadRequest},
 		{name: "streaming cyber policy", provider: "codex", stream: true, err: cyberPolicyErr, wantStatus: http.StatusBadGateway},
+		{name: "streaming bio policy", provider: "codex", stream: true, err: bioPolicyErr, wantStatus: http.StatusBadGateway},
 		{name: "non-streaming message too big", provider: "codex", err: tooLargeErr, wantStatus: http.StatusRequestEntityTooLarge},
 		{name: "streaming message too big", provider: "codex", stream: true, err: tooLargeErr, wantStatus: http.StatusRequestEntityTooLarge},
 		{name: "non-streaming plain bad request", err: plainBadRequestErr, wantStatus: http.StatusBadRequest},
@@ -2148,6 +2153,49 @@ func TestManager_MarkResult_RequestScopedNotFoundDoesNotCooldownAuth(t *testing.
 	}
 	if state := updated.ModelStates[model]; state != nil {
 		t.Fatalf("expected request-scoped 404 to avoid model cooldown state, got %#v", state)
+	}
+}
+
+func TestPlainModelNotFoundPreservesStandaloneDispatch(t *testing.T) {
+	previous := quotaCooldownDisabled.Swap(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+	for _, tc := range []struct {
+		name           string
+		status         int
+		count, blocked bool
+	}{
+		{"generate-400", 400, false, false}, {"generate-404", 404, false, true},
+		{"count-400", 400, true, false}, {"count-404", 404, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewManager(nil, nil, nil)
+			a := &Auth{ID: tc.name, Provider: "claude"}
+			const model = "plain-not-found"
+			reg := registry.GetGlobalRegistry()
+			reg.RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{{ID: model}})
+			t.Cleanup(func() { reg.UnregisterClient(a.ID) })
+			executor := &authFallbackExecutor{id: a.Provider}
+			invoke := m.Execute
+			fail := map[string]error{a.ID: &Error{HTTPStatus: tc.status, Message: "model_not_found"}}
+			if tc.count {
+				executor.countTokenErrors, invoke = fail, m.ExecuteCount
+			} else {
+				executor.executeErrors = fail
+			}
+			m.RegisterExecutor(executor)
+			if _, err := m.Register(t.Context(), a); err != nil {
+				t.Fatal(err)
+			}
+			req := cliproxyexecutor.Request{Model: model}
+			if _, err := invoke(t.Context(), []string{a.Provider}, req, cliproxyexecutor.Options{}); err == nil {
+				t.Fatal("expected upstream failure")
+			}
+			delete(fail, a.ID)
+			_, err := m.Execute(t.Context(), []string{a.Provider}, req, cliproxyexecutor.Options{})
+			if (err != nil) != tc.blocked {
+				t.Fatalf("next generation error = %v, want blocked=%t", err, tc.blocked)
+			}
+		})
 	}
 }
 
