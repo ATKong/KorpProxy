@@ -38,6 +38,8 @@ jobs:
             || git remote set-url upstream https://github.com/router-for-me/CLIProxyAPI.git
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Enables the "ours" merge driver used by .gitattributes (keeps our README).
+          git config merge.ours.driver true
 
       - name: Resolve latest upstream release
         id: rel

@@ -15,6 +15,7 @@ upstream's (near-daily) updates.
 | `scripts/sync-upstream.sh` | Local upstream-sync helper | no |
 | `.github/workflows/fork-*.yml` | Our CI (build/test) + 3-hourly upstream-release sync | no |
 | `FORK.md` | This file | no |
+| `.gitattributes` | Keeps our `README.md` on upstream merges | no |
 
 **Golden rule:** the engine stays at the repo root so merges from upstream are
 trivial. Everything *we* add goes in `app/`, `scripts/`, or `fork-*`-named
@@ -63,7 +64,13 @@ UPSTREAM_REF=v7.1.40       ./scripts/sync-upstream.sh   # pin a specific release
 ```
 
 `git rerere` is enabled, so once you resolve a recurring conflict it's replayed
-automatically on future syncs.
+automatically on future local syncs. (The Action starts from a fresh clone, so
+it has no rerere memory; it only stays conflict-free because `main` is kept
+current.)
+
+`README.md` is our own fork README. `.gitattributes` marks it `merge=ours`, and
+both the Action and the sync script enable that driver, so upstream README edits
+never cause a conflict; we always keep ours.
 
 > **Note:** auto-merge needs the repo setting *Settings → Actions → General →
 > "Allow GitHub Actions to create and approve pull requests"* **enabled**, and
