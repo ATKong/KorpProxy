@@ -47,10 +47,10 @@ func (cfg *Config) NormalizeClaudeConfig() {
 		days := DefaultClaudeSessionDatePinDays
 		cfg.Claude.SessionDatePinDays = &days
 	}
-	normalizeClaudeCloakOptions(&cfg.Claude.Cloak.Entrypoint, &cfg.Claude.Cloak.SystemPromptPrefix, &cfg.Claude.Cloak.SystemPromptPrefixFile)
+	normalizeClaudeCloakOptions(&cfg.Claude.Cloak.Entrypoint, &cfg.Claude.Cloak.SystemPromptPrefix, &cfg.Claude.Cloak.SystemPromptPrefixFile, &cfg.Claude.Cloak.CacheTTL)
 }
 
-func normalizeClaudeCloakOptions(entrypoint, systemPromptPrefix, systemPromptPrefixFile *string) {
+func normalizeClaudeCloakOptions(entrypoint, systemPromptPrefix, systemPromptPrefixFile, cacheTTL *string) {
 	if entrypoint != nil {
 		if normalized, ok := NormalizeClaudeCloakEntrypoint(*entrypoint); ok {
 			*entrypoint = normalized
@@ -63,6 +63,13 @@ func normalizeClaudeCloakOptions(entrypoint, systemPromptPrefix, systemPromptPre
 	}
 	if systemPromptPrefixFile != nil {
 		*systemPromptPrefixFile = strings.TrimSpace(*systemPromptPrefixFile)
+	}
+	if cacheTTL != nil {
+		if normalized, ok := NormalizeClaudeCloakCacheTTL(*cacheTTL); ok {
+			*cacheTTL = normalized
+		} else {
+			*cacheTTL = strings.TrimSpace(*cacheTTL)
+		}
 	}
 }
 
@@ -386,6 +393,7 @@ func (cfg *Config) SanitizeXAIKeys() {
 	cfg.XAIKey = sanitizeCodexKeyEntries(cfg.XAIKey)
 	for i := range cfg.XAIKey {
 		cfg.XAIKey[i].AlphaSearch = false
+		cfg.XAIKey[i].HTTPToWebsockets = false
 	}
 }
 
@@ -417,6 +425,7 @@ func sanitizeMetaKeyEntries(entries []MetaKey) []MetaKey {
 		e.Headers = NormalizeHeaders(e.Headers)
 		e.ExcludedModels = NormalizeExcludedModels(e.ExcludedModels)
 		e.AlphaSearch = false
+		e.HTTPToWebsockets = false
 		out = append(out, e)
 	}
 	return out
@@ -558,6 +567,25 @@ func (cfg AntigravityConfig) Validate() error {
 	return ValidateAntigravityAICodeEndpointMode(cfg.AICodeEndpointMode)
 }
 
+// Validate checks Meta provider settings before they are applied.
+func (cfg MetaConfig) Validate() error {
+	const prefix = "upstream.meta."
+	if raw := strings.TrimSpace(cfg.ConnectionPool.IdleConnTimeout); raw != "" {
+		if idle, errParse := time.ParseDuration(raw); errParse != nil || idle <= 0 {
+			return fmt.Errorf("invalid %sconnection-pool.idle-conn-timeout %q: expected a positive Go duration", prefix, raw)
+		}
+	}
+	return nil
+}
+
+// SanitizeMeta normalizes Meta provider settings.
+func (cfg *Config) SanitizeMeta() {
+	if cfg == nil {
+		return
+	}
+	cfg.Meta.ConnectionPool.IdleConnTimeout = strings.TrimSpace(cfg.Meta.ConnectionPool.IdleConnTimeout)
+}
+
 // SanitizeAntigravity normalizes Antigravity provider settings.
 func (cfg *Config) SanitizeAntigravity() {
 	if cfg == nil {
@@ -572,6 +600,16 @@ func (cfg *Config) SanitizeAntigravity() {
 	} else {
 		cfg.Antigravity.AICodeEndpointMode = strings.TrimSpace(cfg.Antigravity.AICodeEndpointMode)
 	}
+}
+
+// SanitizeGoogleUltra trims Google AI Ultra OAuth configuration fields.
+func (cfg *Config) SanitizeGoogleUltra() {
+	if cfg == nil {
+		return
+	}
+	cfg.GoogleUltra.ClientID = strings.TrimSpace(cfg.GoogleUltra.ClientID)
+	cfg.GoogleUltra.ClientSecret = strings.TrimSpace(cfg.GoogleUltra.ClientSecret)
+	cfg.GoogleUltra.ClientVersion = strings.TrimSpace(cfg.GoogleUltra.ClientVersion)
 }
 
 // SanitizeDevin normalizes Devin sensitive-word settings.
@@ -606,7 +644,7 @@ func NormalizeCloakConfig(cloak *CloakConfig) *CloakConfig {
 	}
 	cloak.SensitiveWordsReplace = NormalizeSensitiveWordsReplace(cloak.SensitiveWordsReplace)
 	cloak.SensitivePatternsReplace = NormalizeSensitivePatternsReplace(cloak.SensitivePatternsReplace)
-	normalizeClaudeCloakOptions(&cloak.Entrypoint, &cloak.SystemPromptPrefix, &cloak.SystemPromptPrefixFile)
+	normalizeClaudeCloakOptions(&cloak.Entrypoint, &cloak.SystemPromptPrefix, &cloak.SystemPromptPrefixFile, &cloak.CacheTTL)
 	return cloak
 }
 

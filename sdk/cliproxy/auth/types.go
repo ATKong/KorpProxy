@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,7 +18,6 @@ import (
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
-
 	"github.com/gin-gonic/gin"
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
@@ -73,7 +73,7 @@ type Auth struct {
 	Storage baseauth.TokenStorage `json:"-"`
 	// CopilotCatalog holds this account's discovered routes in memory only.
 	CopilotCatalog *copilot.Catalog `json:"-"`
-	// CodexRefreshPatch carries an immutable pending credential update, never configuration.
+	// CodexRefreshPatch shares a credential update and its commit status across clones, never configuration.
 	CodexRefreshPatch *codex.CredentialRefreshPatch `json:"-"`
 	// Label is an optional human readable label for logging.
 	Label string `json:"label,omitempty"`
@@ -103,6 +103,10 @@ type Auth struct {
 	CreatedAt time.Time `json:"created_at"`
 	// UpdatedAt is the last modification timestamp in UTC.
 	UpdatedAt time.Time `json:"updated_at"`
+	// CredentialObservedAt orders account feedback independently of model executions.
+	CredentialObservedAt time.Time `json:"credential_observed_at,omitzero"`
+	// QuotaResetAt fences quota reports predating an explicit account reset.
+	QuotaResetAt time.Time `json:"quota_reset_at,omitzero"`
 	// LastRefreshedAt records the last successful refresh time in UTC.
 	LastRefreshedAt time.Time `json:"last_refreshed_at"`
 	// NextRefreshAfter is the earliest time a refresh should retrigger.
@@ -113,6 +117,9 @@ type Auth struct {
 	NextRetryAfter time.Time `json:"next_retry_after"`
 	// ModelStates tracks per-model runtime availability data.
 	ModelStates map[string]*ModelState `json:"model_states,omitempty"`
+	// Local registrations may publish a bare route independently of the qualified model.
+	// Host projections have their own catalogs and must not consult this process's registry.
+	localModelManager *Manager
 
 	// Runtime carries non-serialisable data used during execution (in-memory only).
 	Runtime any `json:"-"`
@@ -159,15 +166,17 @@ type Auth struct {
 	// stamped at or below it were dispatched before the cooldown existed and
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
-	cooldownRecordedSeq         uint64    `json:"-"`
-	forceCooldownUntil          time.Time `json:"-"`
-	quotaForceCooldownUntil     time.Time `json:"-"`
-	credQuotaForceUntil         time.Time `json:"-"`
-	credentialRetryAfter        time.Time `json:"-"`
-	nonAuthCredentialRetryAfter time.Time `json:"-"`
-	nonAuthCredentialLastError  *Error    `json:"-"`
-	nonQuotaCooldownUntil       time.Time `json:"-"`
-	forceCooldownSeeded         bool      `json:"-"`
+	cooldownRecordedSeq          uint64    `json:"-"`
+	forceCooldownUntil           time.Time `json:"-"`
+	quotaForceCooldownUntil      time.Time `json:"-"`
+	credQuotaForceUntil          time.Time `json:"-"`
+	credentialRetryAfter         time.Time `json:"-"`
+	authCredentialRebindUntil    time.Time `json:"-"`
+	nonAuthCredentialRetryAfter  time.Time `json:"-"`
+	nonAuthCredentialLastError   *Error    `json:"-"`
+	nonAuthCredentialRebindUntil time.Time `json:"-"`
+	nonQuotaCooldownUntil        time.Time `json:"-"`
+	forceCooldownSeeded          bool      `json:"-"`
 
 	recentRequests recentRequestRing `json:"-"`
 	indexAssigned  bool              `json:"-"`
@@ -290,6 +299,7 @@ func (a *Auth) FileSnapshotMatchesDisk() bool {
 
 const (
 	AttributeAuthIndexSeed   = "auth_index_seed"
+	AttributePluginOwned     = "plugin_owned" // Includes plugins that return a single credential.
 	AttributePluginVirtual   = "plugin_virtual"
 	AttributeVirtualSource   = "virtual_source"
 	pluginVirtualAttrEnabled = "true"
@@ -303,6 +313,7 @@ func MarkPluginVirtualAuth(auth *Auth, sourcePath string, ordinal int) {
 	if auth.Attributes == nil {
 		auth.Attributes = make(map[string]string)
 	}
+	auth.Attributes[AttributePluginOwned] = "true"
 	auth.Attributes[AttributePluginVirtual] = pluginVirtualAttrEnabled
 	sourcePath = strings.TrimSpace(sourcePath)
 	if sourcePath != "" {
@@ -380,18 +391,8 @@ type QuotaState struct {
 // Clone returns an independent copy of the quota state.
 func (q QuotaState) Clone() QuotaState {
 	copyQuota := q
-	if len(q.Signals) > 0 {
-		copyQuota.Signals = make(map[string]string, len(q.Signals))
-		for key, value := range q.Signals {
-			copyQuota.Signals[key] = value
-		}
-	}
-	if len(q.cooldownSignals) > 0 {
-		copyQuota.cooldownSignals = make(map[string]string, len(q.cooldownSignals))
-		for key, value := range q.cooldownSignals {
-			copyQuota.cooldownSignals[key] = value
-		}
-	}
+	copyQuota.Signals = maps.Clone(q.Signals)
+	copyQuota.cooldownSignals = maps.Clone(q.cooldownSignals)
 	return copyQuota
 }
 
@@ -409,19 +410,28 @@ type ModelState struct {
 	LastError *Error `json:"last_error,omitempty"`
 	// Quota retains quota information if this model hit rate limits.
 	Quota QuotaState `json:"quota"`
-	// UpdatedAt tracks the last update timestamp for this model state.
+	// AccountEventAt dates the enclosing account snapshot for refresh/restore.
+	AccountEventAt time.Time `json:"account_event_at,omitzero"`
+	// LastObservedAt includes diagnostic-only feedback. QuotaResetAt orders explicit resets.
+	LastObservedAt time.Time `json:"last_observed_at,omitzero"`
+	QuotaResetAt   time.Time `json:"quota_reset_at,omitzero"`
+	// NonQuota preserves the provenance of independent failures when a model 429 masks them.
+	NonQuota *ModelFailureObservation `json:"non_quota_failure,omitempty"`
+	// UpdatedAt is the execution time. An account wrap or release does not advance it.
 	UpdatedAt time.Time `json:"updated_at"`
 	// cooldownRecordedSeq is the execution sequence watermark captured when
 	// the current model cooldown was recorded. Successes from executions
 	// stamped at or below it were dispatched before the cooldown existed and
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
-	cooldownRecordedSeq      uint64    `json:"-"`
-	forceCooldownUntil       time.Time `json:"-"`
-	quotaForceCooldownUntil  time.Time `json:"-"`
-	nonQuotaCooldownUntil    time.Time `json:"-"`
-	nonCapacityCooldownUntil time.Time `json:"-"`
-	forceCooldownSeeded      bool      `json:"-"`
+	cooldownRecordedSeq             uint64    `json:"-"`
+	forceCooldownUntil              time.Time `json:"-"`
+	quotaForceCooldownUntil         time.Time `json:"-"`
+	nonQuotaCooldownUntil           time.Time `json:"-"`
+	nonCapacityCooldownUntil        time.Time `json:"-"`
+	nonAuthNonQuotaCooldownUntil    time.Time `json:"-"`
+	nonAuthNonCapacityCooldownUntil time.Time `json:"-"`
+	forceCooldownSeeded             bool      `json:"-"`
 	// credentialQuotaShadow holds this model's independent (own-failure)
 	// cooldown layer while the outer fields present the auth-level
 	// credential quota propagated over it, so quota restoration can drop
@@ -546,7 +556,7 @@ func (a *Auth) Clone() *Auth {
 		copyAuth.ProxyConnectionPool = a.ProxyConnectionPool.Clone()
 	}
 	if a.Metadata != nil {
-		copyAuth.Metadata = cloneMetadataMap(a.Metadata)
+		copyAuth.Metadata = CloneMetadata(a.Metadata)
 	}
 	if a.ModelStates != nil {
 		copyAuth.ModelStates = make(map[string]*ModelState, len(a.ModelStates))
@@ -604,7 +614,7 @@ func (o *ProxyConnectionPoolOverride) Clone() *ProxyConnectionPoolOverride {
 func cloneMetadataValue(value any) any {
 	switch typed := value.(type) {
 	case map[string]any:
-		return cloneMetadataMap(typed)
+		return CloneMetadata(typed)
 	case []string:
 		s := make([]string, len(typed))
 		copy(s, typed)
@@ -620,7 +630,8 @@ func cloneMetadataValue(value any) any {
 	}
 }
 
-func cloneMetadataMap(src map[string]any) map[string]any {
+// CloneMetadata copies nested credential objects and arrays for independent mutation.
+func CloneMetadata(src map[string]any) map[string]any {
 	if src == nil {
 		return nil
 	}
@@ -804,6 +815,7 @@ func (m *ModelState) Clone() *ModelState {
 	}
 	copyState := *m
 	copyState.Quota = m.Quota.Clone()
+	copyState.NonQuota = m.NonQuota.clone()
 	if m.LastError != nil {
 		copyState.LastError = m.LastError.Clone()
 	}
@@ -820,6 +832,7 @@ func (m *ModelState) cloneShallow() *ModelState {
 	}
 	copyState := *m
 	copyState.Quota = m.Quota.Clone()
+	copyState.NonQuota = m.NonQuota.clone()
 	copyState.credentialQuotaShadow = nil
 	if m.LastError != nil {
 		copyState.LastError = m.LastError.Clone()
@@ -904,7 +917,9 @@ func (a *Auth) RequestRetryOverride() (int, bool) {
 	return 0, false
 }
 
-func parseBoolAny(val any) (bool, bool) {
+// ParseCredentialBool reads a boolean flag or its legacy string representation.
+// The second result distinguishes explicit false from absent or invalid input.
+func ParseCredentialBool(val any) (bool, bool) {
 	switch typed := val.(type) {
 	case bool:
 		return typed, true
@@ -918,6 +933,13 @@ func parseBoolAny(val any) (bool, bool) {
 			return false, false
 		}
 		return parsed, true
+	default:
+		return false, false
+	}
+}
+
+func parseBoolAny(val any) (bool, bool) {
+	switch typed := val.(type) {
 	case float64:
 		return typed != 0, true
 	case json.Number:
@@ -927,7 +949,7 @@ func parseBoolAny(val any) (bool, bool) {
 		}
 		return parsed != 0, true
 	default:
-		return false, false
+		return ParseCredentialBool(val)
 	}
 }
 
@@ -1000,20 +1022,28 @@ func IsCodexUseSIWC(a *Auth) bool {
 	if a == nil {
 		return false
 	}
-	enabled := false
+	provider := strings.TrimSpace(a.Provider)
+	if provider == "" && a.Metadata != nil {
+		if rawType, ok := a.Metadata["type"].(string); ok {
+			provider = strings.TrimSpace(rawType)
+		}
+	}
+	if provider != "" && !strings.EqualFold(provider, "codex") {
+		return false
+	}
 	if len(a.Attributes) > 0 {
 		if raw := strings.TrimSpace(a.Attributes["use_siwc"]); raw != "" {
 			if parsed, ok := parseBoolAny(raw); ok {
-				enabled = parsed
+				return parsed
 			}
 		}
 	}
-	if !enabled && a.Metadata != nil {
+	if a.Metadata != nil {
 		if parsed, ok := parseBoolAny(a.Metadata["use_siwc"]); ok {
-			enabled = parsed
+			return parsed
 		}
 	}
-	return enabled
+	return false
 }
 
 // IsCodexClientUserAgent reports whether userAgent identifies a Codex client.
@@ -1337,6 +1367,10 @@ func CodexOuterNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh
 
 // CodexSIWCNeedsRefresh evaluates the nested "siwc" credential section refresh due time and whether it needs refresh at now.
 func CodexSIWCNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh bool, needsRefresh bool) {
+	return codexSIWCNeedsRefresh(a, now, false)
+}
+
+func codexSIWCNeedsRefresh(a *Auth, now time.Time, managedByHome bool) (dueAt time.Time, hasRefresh bool, needsRefresh bool) {
 	if a == nil || a.Metadata == nil {
 		return time.Time{}, false, false
 	}
@@ -1346,7 +1380,7 @@ func CodexSIWCNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh 
 	}
 	refreshToken, _ := siwcMap["refresh_token"].(string)
 	clientID, _ := siwcMap["client_id"].(string)
-	if strings.TrimSpace(refreshToken) == "" || strings.TrimSpace(clientID) == "" {
+	if (!managedByHome && strings.TrimSpace(refreshToken) == "") || strings.TrimSpace(clientID) == "" {
 		return time.Time{}, false, false
 	}
 	hasRefresh = true
@@ -1464,6 +1498,7 @@ const (
 	RenewalStateRetryScheduled        = "retry_scheduled"
 	RenewalStateRenewalVerified       = "renewal_verified"
 	RenewalStateAwaitingFirstRenewal  = "awaiting_first_renewal"
+	RenewalStateDisabled              = "disabled"
 
 	RecoveryStageSignInRequired    = "sign_in_required"
 	RecoveryStageCredentialSaved   = "credential_saved"
@@ -1481,6 +1516,9 @@ func (a *Auth) RenewalStateAt(now time.Time) string {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	if hasClaudeAccountOnHoldDisabled(a) {
+		return RenewalStateDisabled
+	}
 	if a.RequiresSignIn {
 		if !a.HasValidAccessToken(now) || hasUnauthorizedAuthFailure(a) {
 			return RenewalStateExpiredSignInRequired
@@ -1488,6 +1526,9 @@ func (a *Auth) RenewalStateAt(now time.Time) string {
 		return RenewalStateSignInRequired
 	}
 	if a.RefreshError != nil {
+		if (a.Disabled || a.Status == StatusDisabled) && !a.RefreshError.Retryable && a.NextRefreshAfter.IsZero() {
+			return RenewalStateDisabled
+		}
 		return RenewalStateRetryScheduled
 	}
 	if a.RenewalVerified {

@@ -49,6 +49,18 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.EffectiveThoughtSignatureTTL() != newCfg.EffectiveThoughtSignatureTTL() {
 		changes = append(changes, fmt.Sprintf("kv-store.thought-signature-ttl: %s -> %s", oldCfg.EffectiveThoughtSignatureTTL(), newCfg.EffectiveThoughtSignatureTTL()))
 	}
+	if oldCfg.EffectiveKVStoreSyncMode() != newCfg.EffectiveKVStoreSyncMode() {
+		changes = append(changes, fmt.Sprintf("kv-store.sync-mode: %s -> %s", oldCfg.EffectiveKVStoreSyncMode(), newCfg.EffectiveKVStoreSyncMode()))
+	}
+	if oldCfg.EffectiveKVStoreSyncInterval() != newCfg.EffectiveKVStoreSyncInterval() {
+		changes = append(changes, fmt.Sprintf("kv-store.sync-interval: %s -> %s", oldCfg.EffectiveKVStoreSyncInterval(), newCfg.EffectiveKVStoreSyncInterval()))
+	}
+	if oldCfg.EffectiveKVStoreTTLRefreshThreshold() != newCfg.EffectiveKVStoreTTLRefreshThreshold() {
+		changes = append(changes, fmt.Sprintf("kv-store.ttl-refresh-threshold: %s -> %s",
+			strconv.FormatFloat(oldCfg.EffectiveKVStoreTTLRefreshThreshold(), 'f', -1, 64),
+			strconv.FormatFloat(newCfg.EffectiveKVStoreTTLRefreshThreshold(), 'f', -1, 64),
+		))
+	}
 	if oldCfg.LoggingToFile != newCfg.LoggingToFile {
 		changes = append(changes, fmt.Sprintf("logging-to-file: %t -> %t", oldCfg.LoggingToFile, newCfg.LoggingToFile))
 	}
@@ -167,6 +179,32 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		changes = append(changes, fmt.Sprintf("antigravity.connection-pool.max-idle-conns-per-host: %s -> %s", oldMaxIdle, newMaxIdle))
 	}
 
+	oldMetaEnabled := "<nil>"
+	if oldCfg.Meta.ConnectionPool.Enabled != nil {
+		oldMetaEnabled = fmt.Sprintf("%t", *oldCfg.Meta.ConnectionPool.Enabled)
+	}
+	newMetaEnabled := "<nil>"
+	if newCfg.Meta.ConnectionPool.Enabled != nil {
+		newMetaEnabled = fmt.Sprintf("%t", *newCfg.Meta.ConnectionPool.Enabled)
+	}
+	if oldMetaEnabled != newMetaEnabled {
+		changes = append(changes, fmt.Sprintf("meta.connection-pool.enabled: %s -> %s", oldMetaEnabled, newMetaEnabled))
+	}
+	if oldCfg.Meta.ConnectionPool.IdleConnTimeout != newCfg.Meta.ConnectionPool.IdleConnTimeout {
+		changes = append(changes, fmt.Sprintf("meta.connection-pool.idle-conn-timeout: %q -> %q", oldCfg.Meta.ConnectionPool.IdleConnTimeout, newCfg.Meta.ConnectionPool.IdleConnTimeout))
+	}
+	oldMetaMaxIdle := "<nil>"
+	if oldCfg.Meta.ConnectionPool.MaxIdleConnsPerHost != nil {
+		oldMetaMaxIdle = fmt.Sprintf("%d", *oldCfg.Meta.ConnectionPool.MaxIdleConnsPerHost)
+	}
+	newMetaMaxIdle := "<nil>"
+	if newCfg.Meta.ConnectionPool.MaxIdleConnsPerHost != nil {
+		newMetaMaxIdle = fmt.Sprintf("%d", *newCfg.Meta.ConnectionPool.MaxIdleConnsPerHost)
+	}
+	if oldMetaMaxIdle != newMetaMaxIdle {
+		changes = append(changes, fmt.Sprintf("meta.connection-pool.max-idle-conns-per-host: %s -> %s", oldMetaMaxIdle, newMetaMaxIdle))
+	}
+
 	if oldCfg.Codex.DisableCodexCloaking != newCfg.Codex.DisableCodexCloaking {
 		changes = append(changes, fmt.Sprintf("codex.disable-codex-cloaking: %t -> %t", oldCfg.Codex.DisableCodexCloaking, newCfg.Codex.DisableCodexCloaking))
 	}
@@ -197,6 +235,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	if oldCfg.Claude.ServerSideFallback != newCfg.Claude.ServerSideFallback {
 		changes = append(changes, fmt.Sprintf("claude.server-side-fallback: %t -> %t", oldCfg.Claude.ServerSideFallback, newCfg.Claude.ServerSideFallback))
 	}
+	if oldCfg.Claude.UpstreamRequestCompression != newCfg.Claude.UpstreamRequestCompression {
+		changes = append(changes, fmt.Sprintf("claude.upstream-request-compression: %t -> %t", oldCfg.Claude.UpstreamRequestCompression, newCfg.Claude.UpstreamRequestCompression))
+	}
 	if strings.TrimSpace(oldCfg.Claude.Cloak.Entrypoint) != strings.TrimSpace(newCfg.Claude.Cloak.Entrypoint) {
 		changes = append(changes, fmt.Sprintf("claude.cloak.entrypoint: %s -> %s", displayOptionalValue(oldCfg.Claude.Cloak.Entrypoint), displayOptionalValue(newCfg.Claude.Cloak.Entrypoint)))
 	}
@@ -205,6 +246,12 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 	}
 	if strings.TrimSpace(oldCfg.Claude.Cloak.SystemPromptPrefixFile) != strings.TrimSpace(newCfg.Claude.Cloak.SystemPromptPrefixFile) {
 		changes = append(changes, fmt.Sprintf("claude.cloak.system-prompt-prefix-file: %s -> %s", displayOptionalValue(oldCfg.Claude.Cloak.SystemPromptPrefixFile), displayOptionalValue(newCfg.Claude.Cloak.SystemPromptPrefixFile)))
+	}
+	if strings.TrimSpace(oldCfg.Claude.Cloak.CacheTTL) != strings.TrimSpace(newCfg.Claude.Cloak.CacheTTL) {
+		changes = append(changes, fmt.Sprintf("claude.cloak.cache-ttl: %s -> %s", displayOptionalValue(oldCfg.Claude.Cloak.CacheTTL), displayOptionalValue(newCfg.Claude.Cloak.CacheTTL)))
+	}
+	if oldCfg.Claude.Cloak.CallerSystemAsReminder != newCfg.Claude.Cloak.CallerSystemAsReminder {
+		changes = append(changes, fmt.Sprintf("claude.cloak.caller-system-as-reminder: %t -> %t", oldCfg.Claude.Cloak.CallerSystemAsReminder, newCfg.Claude.Cloak.CallerSystemAsReminder))
 	}
 	if oldCfg.XAI.InjectXSearch != newCfg.XAI.InjectXSearch {
 		changes = append(changes, fmt.Sprintf("xai.inject-x-search: %t -> %t", oldCfg.XAI.InjectXSearch, newCfg.XAI.InjectXSearch))
@@ -400,6 +447,10 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 				if strings.TrimSpace(o.Cloak.SystemPromptPrefixFile) != strings.TrimSpace(n.Cloak.SystemPromptPrefixFile) {
 					changes = append(changes, fmt.Sprintf("claude[%d].cloak.system-prompt-prefix-file: %s -> %s", i, displayOptionalValue(o.Cloak.SystemPromptPrefixFile), displayOptionalValue(n.Cloak.SystemPromptPrefixFile)))
 				}
+				if strings.TrimSpace(o.Cloak.CacheTTL) != strings.TrimSpace(n.Cloak.CacheTTL) {
+					changes = append(changes, fmt.Sprintf("claude[%d].cloak.cache-ttl: %s -> %s", i, displayOptionalValue(o.Cloak.CacheTTL), displayOptionalValue(n.Cloak.CacheTTL)))
+				}
+				changes = appendOptionalBoolChange(changes, fmt.Sprintf("claude[%d].cloak.caller-system-as-reminder", i), o.Cloak.CallerSystemAsReminder, n.Cloak.CallerSystemAsReminder)
 			}
 		}
 	}
@@ -424,11 +475,15 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			if o.Websockets != n.Websockets {
 				changes = append(changes, fmt.Sprintf("codex[%d].websockets: %t -> %t", i, o.Websockets, n.Websockets))
 			}
+			if o.HTTPToWebsockets != n.HTTPToWebsockets {
+				changes = append(changes, fmt.Sprintf("codex[%d].http-to-websockets: %t -> %t", i, o.HTTPToWebsockets, n.HTTPToWebsockets))
+			}
 			if o.AlphaSearch != n.AlphaSearch {
 				changes = append(changes, fmt.Sprintf("codex[%d].alpha-search: %t -> %t", i, o.AlphaSearch, n.AlphaSearch))
 			}
 			changes = appendOptionalBoolChange(changes, fmt.Sprintf("codex[%d].disable-cooling", i), o.DisableCooling, n.DisableCooling)
 			changes = appendOptionalBoolChange(changes, fmt.Sprintf("codex[%d].disable-codex-cloaking", i), o.DisableCodexCloaking, n.DisableCodexCloaking)
+			changes = appendOptionalDisableImageGenerationChange(changes, fmt.Sprintf("codex[%d].disable-image-generation", i), o.DisableImageGeneration, n.DisableImageGeneration)
 			if strings.TrimSpace(o.APIKey) != strings.TrimSpace(n.APIKey) {
 				changes = append(changes, fmt.Sprintf("codex[%d].api-key: updated", i))
 			}
@@ -745,6 +800,30 @@ func formatOptionalBool(value *bool) string {
 		return "inherit"
 	}
 	return fmt.Sprintf("%t", *value)
+}
+
+func appendOptionalDisableImageGenerationChange(changes []string, field string, oldVal, newVal *config.DisableImageGenerationMode) []string {
+	if optionalDisableImageGenerationEqual(oldVal, newVal) {
+		return changes
+	}
+	return append(changes, fmt.Sprintf("%s: %s -> %s", field, formatOptionalDisableImageGeneration(oldVal), formatOptionalDisableImageGeneration(newVal)))
+}
+
+func optionalDisableImageGenerationEqual(a, b *config.DisableImageGenerationMode) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func formatOptionalDisableImageGeneration(value *config.DisableImageGenerationMode) string {
+	if value == nil {
+		return "inherit"
+	}
+	return value.String()
 }
 
 func optionalIntEqual(a, b *int) bool {
