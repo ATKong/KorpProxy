@@ -4,6 +4,14 @@
     <title>KorpProxy</title>
     <description>KorpProxy app updates</description>
     <item>
+      <title>Version 0.2.69</title>
+      <pubDate>Mon, 14 Dec 2026 12:32:43 GMT</pubDate>
+      <sparkle:version>5751</sparkle:version>
+      <sparkle:shortVersionString>0.2.69</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <enclosure url="https://github.com/ATKong/KorpProxy/releases/download/app-v0.2.69/KorpProxy-0.2.69.zip" length="52990430" type="application/octet-stream" sparkle:edSignature="UDrRtBc2FVl82La4IXJPYNcJ1oD9gt/UNl+CIL366lzkofWaB1Km2rVamiDWJ+iCQp39X/2/lUsZO4ny6Iz7Cg==" />
+    </item>
+    <item>
       <title>Version 0.2.68</title>
       <pubDate>Sat, 07 Nov 2026 21:28:15 GMT</pubDate>
       <sparkle:version>4909</sparkle:version>
