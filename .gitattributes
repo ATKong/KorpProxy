@@ -1,0 +1,6 @@
+# KorpProxy fork-only file (upstream has no .gitattributes).
+# README.md is our own fork README; upstream edits theirs often. The "ours"
+# merge driver keeps our version during upstream syncs instead of conflicting.
+# Requires `git config merge.ours.driver true` (set by fork-sync.yml and
+# scripts/sync-upstream.sh); without it git falls back to a normal merge.
+README.md merge=ours

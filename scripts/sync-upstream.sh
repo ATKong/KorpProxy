@@ -24,6 +24,8 @@ cd "$(git rev-parse --show-toplevel)"
 # Make repeated conflict resolutions automatic.
 git config rerere.enabled true
 git config rerere.autoupdate true
+# Enables the "ours" merge driver used by .gitattributes (keeps our README).
+git config merge.ours.driver true
 
 if ! git diff --quiet || ! git diff --cached --quiet; then
   echo "✖ Working tree is dirty — commit or stash before syncing." >&2
