@@ -1,10 +1,10 @@
 package auth
 
 import (
-	"encoding/json"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 )
 
@@ -48,7 +48,7 @@ type errorEventModelStatus struct {
 }
 
 func (m *Manager) publishErrorEvent(result Result, authSnapshot *Auth) {
-	if m == nil || result.Success || authSnapshot == nil || m.HomeEnabled() {
+	if m == nil || result.Success || result.stateOnly || authSnapshot == nil || m.HomeEnabled() {
 		return
 	}
 	payload, ok := buildErrorEventPayload(result, authSnapshot)
@@ -104,7 +104,7 @@ func errorEventModelStatusFrom(model string, authSnapshot *Auth) *errorEventMode
 	if model == "" || authSnapshot == nil || authSnapshot.ModelStates == nil {
 		return nil
 	}
-	state := authSnapshot.ModelStates[model]
+	state := existingModelState(authSnapshot, model)
 	if state == nil {
 		return nil
 	}

@@ -2,8 +2,9 @@ package management
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -92,7 +95,7 @@ func setupSIWCFlow(t *testing.T, blocked bool) *siwcFixture {
 			}
 		})
 	}
-	h := &Handler{cfg: cfg, authManager: manager, siwcOAuthFactory: func(*config.Config) siwcOAuthService { return service }}
+	h := &Handler{cfg: cfg, authManager: manager, siwcOAuthFactory: func(*config.Config, string) siwcOAuthService { return service }}
 	router := gin.New()
 	router.POST("/bind", h.StartSIWCBind)
 	router.GET("/siwc-status", h.GetSIWCStatus)
@@ -809,6 +812,687 @@ func TestWriteAuthFileWaitsForCodexFileLock(t *testing.T) {
 			}
 			if !strings.Contains(string(diskAfter), tc.uploadedBody["note"].(string)) {
 				t.Fatalf("expected uploaded content after lock release, got: %s", string(diskAfter))
+			}
+		})
+	}
+}
+
+func startSIWCConnectCountingProxy(t *testing.T, hits *atomic.Int32) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "proxy sentinel intercepted request", http.StatusBadGateway)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestSIWCBindUsesAccountProxyPrecedence(t *testing.T) {
+	t.Run("account_proxy_overrides_global_proxy", func(t *testing.T) {
+		store := newOAuthSessionStore(time.Minute)
+		replaceOAuthSessionStoreForTest(t, store)
+
+		var globalHits atomic.Int32
+		var accountHits atomic.Int32
+		globalProxy := startSIWCConnectCountingProxy(t, &globalHits)
+		accountProxy := startSIWCConnectCountingProxy(t, &accountHits)
+
+		dir := t.TempDir()
+		path := filepath.Join(dir, "codex.json")
+		metadata := map[string]any{
+			"type":          "codex",
+			"access_token":  "outer",
+			"refresh_token": "outer-refresh",
+			"account_id":    "account",
+			"proxy_url":     accountProxy.URL,
+		}
+		if errWrite := codex.WriteJSONFileAtomic(path, metadata); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+
+		cfg := &config.Config{AuthDir: dir}
+		cfg.ProxyURL = globalProxy.URL
+		manager := coreauth.NewManager(nil, nil, nil)
+		manager.SetConfig(cfg)
+		auth, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+			ID:         "codex.json",
+			FileName:   "codex.json",
+			Provider:   "codex",
+			ProxyURL:   accountProxy.URL,
+			Metadata:   metadata,
+			Attributes: map[string]string{"path": path},
+			Status:     coreauth.StatusActive,
+		})
+		if errRegister != nil {
+			t.Fatal(errRegister)
+		}
+
+		h := &Handler{cfg: cfg, authManager: manager}
+		router := gin.New()
+		router.POST("/bind", h.StartSIWCBind)
+		router.POST("/callback", h.PostOAuthCallbackV8)
+		router.GET("/status", h.GetAuthStatus)
+
+		wStart := siwcRequest(t, router, http.MethodPost, "/bind", map[string]any{"name": auth.FileName})
+		if wStart.Code != http.StatusOK {
+			t.Fatalf("start: %d %s", wStart.Code, wStart.Body.String())
+		}
+		state := ojson.GetBytes(wStart.Body.Bytes(), "state").String()
+		session, ok := store.Get(state)
+		if !ok || session.SIWC == nil {
+			t.Fatal("missing SIWC session")
+		}
+		t.Cleanup(func() { CancelOAuthSession(state) })
+
+		wCB := siwcRequest(t, router, http.MethodPost, "/callback", map[string]any{
+			"provider":     "codex",
+			"redirect_url": siwcCallbackURL(state),
+		})
+		if wCB.Code != http.StatusOK {
+			t.Fatalf("callback: %d %s", wCB.Code, wCB.Body.String())
+		}
+		waitSIWCExchange(t, session.SIWC)
+
+		if accountHits.Load() == 0 {
+			t.Fatalf("expected SIWC token exchange to use account proxy %s, got accountHits=%d globalHits=%d", accountProxy.URL, accountHits.Load(), globalHits.Load())
+		}
+		if globalHits.Load() != 0 {
+			t.Fatalf("expected global proxy not to be used when account proxy is set, got globalHits=%d", globalHits.Load())
+		}
+	})
+
+	t.Run("unreachable_account_proxy_fails_without_global_fallback", func(t *testing.T) {
+		for _, scheme := range []string{"http", "socks5h"} {
+			t.Run(scheme, func(t *testing.T) {
+				store := newOAuthSessionStore(time.Minute)
+				replaceOAuthSessionStoreForTest(t, store)
+
+				var globalHits atomic.Int32
+				globalProxy := startSIWCConnectCountingProxy(t, &globalHits)
+
+				ln, errListen := net.Listen("tcp", "127.0.0.1:0")
+				if errListen != nil {
+					t.Fatal(errListen)
+				}
+				deadProxyURL := scheme + "://" + ln.Addr().String()
+				_ = ln.Close()
+
+				dir := t.TempDir()
+				path := filepath.Join(dir, "codex.json")
+				metadata := map[string]any{
+					"type":          "codex",
+					"access_token":  "outer",
+					"refresh_token": "outer-refresh",
+					"account_id":    "account",
+					"proxy_url":     deadProxyURL,
+				}
+				if errWrite := codex.WriteJSONFileAtomic(path, metadata); errWrite != nil {
+					t.Fatal(errWrite)
+				}
+
+				cfg := &config.Config{AuthDir: dir}
+				cfg.ProxyURL = globalProxy.URL
+				manager := coreauth.NewManager(nil, nil, nil)
+				manager.SetConfig(cfg)
+				auth, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+					ID:         "codex.json",
+					FileName:   "codex.json",
+					Provider:   "codex",
+					ProxyURL:   deadProxyURL,
+					Metadata:   metadata,
+					Attributes: map[string]string{"path": path},
+					Status:     coreauth.StatusActive,
+				})
+				if errRegister != nil {
+					t.Fatal(errRegister)
+				}
+
+				h := &Handler{cfg: cfg, authManager: manager}
+				router := gin.New()
+				router.POST("/bind", h.StartSIWCBind)
+				router.POST("/callback", h.PostOAuthCallbackV8)
+				router.GET("/status", h.GetAuthStatus)
+
+				wStart := siwcRequest(t, router, http.MethodPost, "/bind", map[string]any{"name": auth.FileName})
+				if wStart.Code != http.StatusOK {
+					t.Fatalf("start: %d %s", wStart.Code, wStart.Body.String())
+				}
+				state := ojson.GetBytes(wStart.Body.Bytes(), "state").String()
+				session, ok := store.Get(state)
+				if !ok || session.SIWC == nil {
+					t.Fatal("missing SIWC session")
+				}
+				t.Cleanup(func() { CancelOAuthSession(state) })
+
+				wCB := siwcRequest(t, router, http.MethodPost, "/callback", map[string]any{
+					"provider":     "codex",
+					"redirect_url": siwcCallbackURL(state),
+				})
+				if wCB.Code != http.StatusOK {
+					t.Fatalf("callback: %d %s", wCB.Code, wCB.Body.String())
+				}
+				waitSIWCExchange(t, session.SIWC)
+
+				status := performOAuthStatusRequest(t, router, state)
+				if status.Status != "error" {
+					t.Fatalf("expected error status on unreachable %s account proxy, got %#v", scheme, status)
+				}
+				if globalHits.Load() != 0 {
+					t.Fatalf("expected no fallback to global proxy when %s account proxy fails, got globalHits=%d", scheme, globalHits.Load())
+				}
+			})
+		}
+	})
+}
+
+func TestSIWCBindProxyEndToEndAndValidation(t *testing.T) {
+	cases := []struct {
+		name               string
+		globalProxyMode    string
+		accountProxyMode   string
+		wantAccountHits    int32
+		wantGlobalHits     int32
+		wantDirectHits     int32
+		wantPreserveProxy  bool
+		wantNoDiskProxyKey bool
+	}{
+		{
+			name:              "account_proxy_without_global_proxy",
+			globalProxyMode:   "empty",
+			accountProxyMode:  "proxy",
+			wantAccountHits:   1,
+			wantGlobalHits:    0,
+			wantDirectHits:    0,
+			wantPreserveProxy: true,
+		},
+		{
+			name:              "account_proxy_overrides_different_global_proxy",
+			globalProxyMode:   "proxy",
+			accountProxyMode:  "proxy",
+			wantAccountHits:   1,
+			wantGlobalHits:    0,
+			wantDirectHits:    0,
+			wantPreserveProxy: true,
+		},
+		{
+			name:               "no_account_proxy_inherits_global_proxy",
+			globalProxyMode:    "proxy",
+			accountProxyMode:   "empty",
+			wantAccountHits:    0,
+			wantGlobalHits:     1,
+			wantDirectHits:     0,
+			wantNoDiskProxyKey: true,
+		},
+		{
+			name:              "disk_proxy_url_used_when_memory_proxy_empty",
+			globalProxyMode:   "proxy",
+			accountProxyMode:  "disk-only",
+			wantAccountHits:   1,
+			wantGlobalHits:    0,
+			wantDirectHits:    0,
+			wantPreserveProxy: true,
+		},
+		{
+			name:               "memory_proxy_fallback_when_disk_missing_proxy_url",
+			globalProxyMode:    "proxy",
+			accountProxyMode:   "memory-only",
+			wantAccountHits:    1,
+			wantGlobalHits:     0,
+			wantDirectHits:     0,
+			wantNoDiskProxyKey: true,
+		},
+		{
+			name:              "direct_account_proxy_bypasses_global_proxy",
+			globalProxyMode:   "proxy",
+			accountProxyMode:  "direct",
+			wantAccountHits:   0,
+			wantGlobalHits:    0,
+			wantDirectHits:    1,
+			wantPreserveProxy: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newOAuthSessionStore(time.Minute)
+			replaceOAuthSessionStoreForTest(t, store)
+
+			var directHits atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Via-Session-Proxy") != "1" {
+					directHits.Add(1)
+				}
+				doc := ojson.NewDocString("{}")
+				_ = doc.Set("access_token", "bound-siwc-access")
+				_ = doc.Set("refresh_token", "bound-siwc-refresh")
+				_ = doc.Set("id_token", "bound-siwc-id")
+				_ = doc.Set("expires_in", 3600)
+				_ = doc.Set("scope", codex.SIWCScope)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(doc.Bytes())
+			}))
+			t.Cleanup(upstream.Close)
+			t.Cleanup(codex.OverrideSIWCTokenEndpointURLForTest(upstream.URL))
+
+			var globalHits atomic.Int32
+			var globalProxyURL string
+			if tc.globalProxyMode == "proxy" {
+				gp := startForwardHTTPProxy(t, &globalHits, "", false)
+				t.Cleanup(gp.Close)
+				globalProxyURL = gp.URL
+			}
+
+			var accountHits atomic.Int32
+			var diskProxyURL string
+			var authProxyURL string
+			switch tc.accountProxyMode {
+			case "proxy":
+				ap := startForwardHTTPProxy(t, &accountHits, "", false)
+				t.Cleanup(ap.Close)
+				diskProxyURL = ap.URL
+				authProxyURL = ap.URL
+			case "disk-only":
+				ap := startForwardHTTPProxy(t, &accountHits, "", false)
+				t.Cleanup(ap.Close)
+				diskProxyURL = ap.URL
+			case "memory-only":
+				ap := startForwardHTTPProxy(t, &accountHits, "", false)
+				t.Cleanup(ap.Close)
+				authProxyURL = ap.URL
+			case "direct":
+				diskProxyURL = "direct"
+				authProxyURL = "direct"
+			}
+
+			dir := t.TempDir()
+			path := filepath.Join(dir, "codex.json")
+			metadata := map[string]any{
+				"type":          "codex",
+				"access_token":  "outer",
+				"refresh_token": "outer-refresh",
+				"account_id":    "account",
+				"note":          "keep-me",
+			}
+			if diskProxyURL != "" {
+				metadata["proxy_url"] = diskProxyURL
+			}
+			if errWrite := codex.WriteJSONFileAtomic(path, metadata); errWrite != nil {
+				t.Fatal(errWrite)
+			}
+
+			cfg := &config.Config{AuthDir: dir}
+			cfg.ProxyURL = globalProxyURL
+			manager := coreauth.NewManager(nil, nil, nil)
+			manager.SetConfig(cfg)
+			auth, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+				ID:         "codex.json",
+				FileName:   "codex.json",
+				Provider:   "codex",
+				ProxyURL:   authProxyURL,
+				Metadata:   metadata,
+				Attributes: map[string]string{"path": path},
+				Status:     coreauth.StatusActive,
+			})
+			if errRegister != nil {
+				t.Fatal(errRegister)
+			}
+
+			h := &Handler{cfg: cfg, authManager: manager}
+			router := gin.New()
+			router.POST("/bind", h.StartSIWCBind)
+			router.POST("/callback", h.PostOAuthCallbackV8)
+			router.GET("/status", h.GetAuthStatus)
+
+			wStart := siwcRequest(t, router, http.MethodPost, "/bind", map[string]any{"name": auth.FileName})
+			if wStart.Code != http.StatusOK {
+				t.Fatalf("start: %d %s", wStart.Code, wStart.Body.String())
+			}
+			state := ojson.GetBytes(wStart.Body.Bytes(), "state").String()
+			session, ok := store.Get(state)
+			if !ok || session.SIWC == nil {
+				t.Fatal("missing SIWC session")
+			}
+			t.Cleanup(func() { CancelOAuthSession(state) })
+
+			wCB := siwcRequest(t, router, http.MethodPost, "/callback", map[string]any{
+				"provider":     "codex",
+				"redirect_url": siwcCallbackURL(state),
+			})
+			if wCB.Code != http.StatusOK {
+				t.Fatalf("callback: %d %s", wCB.Code, wCB.Body.String())
+			}
+			waitSIWCExchange(t, session.SIWC)
+
+			status := performOAuthStatusRequest(t, router, state)
+			if status.Status != "ok" {
+				t.Fatalf("status = %#v, want ok", status)
+			}
+			if accountHits.Load() != tc.wantAccountHits {
+				t.Fatalf("accountHits = %d, want %d", accountHits.Load(), tc.wantAccountHits)
+			}
+			if globalHits.Load() != tc.wantGlobalHits {
+				t.Fatalf("globalHits = %d, want %d", globalHits.Load(), tc.wantGlobalHits)
+			}
+			if directHits.Load() != tc.wantDirectHits {
+				t.Fatalf("directHits = %d, want %d", directHits.Load(), tc.wantDirectHits)
+			}
+
+			got, okGot := manager.GetByID(auth.ID)
+			if !okGot || got == nil {
+				t.Fatal("missing auth after bind")
+			}
+			if got.Metadata["note"] != "keep-me" || got.Metadata["use_siwc"] != true {
+				t.Fatalf("unexpected memory metadata after bind: %#v", got.Metadata)
+			}
+			diskBytes, errRead := os.ReadFile(path)
+			if errRead != nil {
+				t.Fatal(errRead)
+			}
+			if !ojson.ValidBytes(diskBytes) {
+				t.Fatalf("invalid disk JSON: %s", string(diskBytes))
+			}
+			disk := ojson.ParseBytes(diskBytes)
+			if disk.Get("note").String() != "keep-me" || !disk.Get("use_siwc").Bool() {
+				t.Fatalf("unexpected disk metadata after bind: %s", string(diskBytes))
+			}
+			if tc.wantPreserveProxy {
+				if got.Metadata["proxy_url"] != diskProxyURL || disk.Get("proxy_url").String() != diskProxyURL {
+					t.Fatalf("proxy_url not preserved: meta=%v disk=%q want=%q", got.Metadata["proxy_url"], disk.Get("proxy_url").String(), diskProxyURL)
+				}
+				if authProxyURL != "" && got.ProxyURL != authProxyURL {
+					t.Fatalf("auth.ProxyURL not preserved: got=%q want=%q", got.ProxyURL, authProxyURL)
+				}
+			}
+			if tc.wantNoDiskProxyKey {
+				if disk.Get("proxy_url").Exists() {
+					t.Fatalf("unexpected proxy_url key written to disk: %s", disk.Get("proxy_url").Raw)
+				}
+				if authProxyURL != "" && got.ProxyURL != authProxyURL {
+					t.Fatalf("auth.ProxyURL not preserved: got=%q want=%q", got.ProxyURL, authProxyURL)
+				}
+			}
+		})
+	}
+
+	t.Run("rejects_invalid_account_proxy_url", func(t *testing.T) {
+		for _, badProxy := range []any{"://bad-proxy", "ftp://127.0.0.1:21", 12345} {
+			store := newOAuthSessionStore(time.Minute)
+			replaceOAuthSessionStoreForTest(t, store)
+
+			dir := t.TempDir()
+			path := filepath.Join(dir, "codex.json")
+			metadata := map[string]any{
+				"type":          "codex",
+				"access_token":  "outer",
+				"refresh_token": "outer-refresh",
+				"account_id":    "account",
+				"proxy_url":     badProxy,
+			}
+			if errWrite := codex.WriteJSONFileAtomic(path, metadata); errWrite != nil {
+				t.Fatal(errWrite)
+			}
+
+			cfg := &config.Config{AuthDir: dir}
+			manager := coreauth.NewManager(nil, nil, nil)
+			manager.SetConfig(cfg)
+			auth, errRegister := manager.Register(context.Background(), &coreauth.Auth{
+				ID:         "codex.json",
+				FileName:   "codex.json",
+				Provider:   "codex",
+				Metadata:   metadata,
+				Attributes: map[string]string{"path": path},
+				Status:     coreauth.StatusActive,
+			})
+			if errRegister != nil {
+				t.Fatal(errRegister)
+			}
+
+			h := &Handler{cfg: cfg, authManager: manager}
+			router := gin.New()
+			router.POST("/bind", h.StartSIWCBind)
+
+			wStart := siwcRequest(t, router, http.MethodPost, "/bind", map[string]any{"name": auth.FileName})
+			if wStart.Code != http.StatusBadRequest {
+				t.Fatalf("bad proxy %v: status = %d, want 400; body = %s", badProxy, wStart.Code, wStart.Body.String())
+			}
+		}
+	})
+}
+
+func TestCodexWebUICallbackForwarderRoutesSIWCToV8Callback(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalNewCodexOAuthService := newCodexOAuthService
+	newCodexOAuthService = func(cfg *config.Config) codexOAuthService {
+		return &fakeCodexOAuthService{}
+	}
+	t.Cleanup(func() {
+		newCodexOAuthService = originalNewCodexOAuthService
+	})
+
+	originalCodexCallbackPort := codexCallbackPort
+	codexCallbackPort = 0
+	t.Cleanup(func() {
+		codexCallbackPort = originalCodexCallbackPort
+	})
+
+	f := setupSIWCFlow(t, false)
+	f.router.GET("/v8/management/oauth/auth-url", f.h.StartOAuthV8)
+	f.router.GET("/v8/management/oauth/callback", f.h.GetOAuthCallbackV8)
+
+	mgmtServer := httptest.NewServer(f.router)
+	t.Cleanup(mgmtServer.Close)
+	srvPort := mgmtServer.Listener.Addr().(*net.TCPAddr).Port
+	f.h.cfg.Port = srvPort
+
+	startReq := httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=codex&is_webui=true", nil)
+	startRec := httptest.NewRecorder()
+	f.router.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start codex webui oauth: status=%d body=%s", startRec.Code, startRec.Body.String())
+	}
+	var codexStart struct {
+		State string `json:"state"`
+	}
+	if errJSON := json.Unmarshal(startRec.Body.Bytes(), &codexStart); errJSON != nil {
+		t.Fatalf("decode codex start response: %v", errJSON)
+	}
+	if codexStart.State == "" {
+		t.Fatalf("missing codex state: %s", startRec.Body.String())
+	}
+
+	callbackForwardersMu.Lock()
+	forwarder := callbackForwarders[0]
+	callbackForwardersMu.Unlock()
+	if forwarder == nil || forwarder.port <= 0 {
+		t.Fatalf("expected active codex callback forwarder, got %+v", forwarder)
+	}
+	t.Cleanup(func() {
+		CancelOAuthSession(codexStart.State)
+		select {
+		case <-forwarder.done:
+		case <-time.After(3 * time.Second):
+			stopCallbackForwarderInstance(0, forwarder)
+			t.Errorf("timed out waiting for codex callback forwarder shutdown")
+		}
+	})
+
+	siwcState, flow := f.start(t)
+
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	forwarderBase := fmt.Sprintf("http://127.0.0.1:%d/auth/callback", forwarder.port)
+	expectedHost := fmt.Sprintf("127.0.0.1:%d", srvPort)
+
+	// 1. Pending SIWC state must be redirected to /v8/management/oauth/callback and complete the bind.
+	siwcQuery := url.Values{
+		"code":      {"issued-code"},
+		"scope":     {"chatgpt.tokens.use.direct email offline_access openid profile resource.invoke"},
+		"state":     {siwcState},
+		"iss":       {"https://auth.openai.com"},
+		"client_id": {"oaiapp_issued"},
+	}
+	siwcResp, errGetSIWC := noRedirectClient.Get(forwarderBase + "?" + siwcQuery.Encode())
+	if errGetSIWC != nil {
+		t.Fatalf("GET forwarder with SIWC state: %v", errGetSIWC)
+	}
+	defer func() {
+		if errClose := siwcResp.Body.Close(); errClose != nil {
+			t.Errorf("close siwc forwarder response body: %v", errClose)
+		}
+	}()
+	if siwcResp.StatusCode != http.StatusFound {
+		t.Fatalf("SIWC forwarder status = %d, want 302", siwcResp.StatusCode)
+	}
+	if gotCC := siwcResp.Header.Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("SIWC forwarder Cache-Control = %q, want no-store", gotCC)
+	}
+	locRaw := siwcResp.Header.Get("Location")
+	loc, errParseLoc := url.Parse(locRaw)
+	if errParseLoc != nil {
+		t.Fatalf("parse Location %q: %v", locRaw, errParseLoc)
+	}
+	if loc.Scheme != "http" || loc.Host != expectedHost || loc.Path != "/v8/management/oauth/callback" {
+		t.Fatalf("SIWC forwarder Location = %q, want http://%s/v8/management/oauth/callback", locRaw, expectedHost)
+	}
+	if loc.Query().Get("state") != siwcState || loc.Query().Get("code") != "issued-code" || loc.Query().Get("client_id") != "oaiapp_issued" {
+		t.Fatalf("SIWC forwarder dropped callback parameters in Location %q", locRaw)
+	}
+
+	// Follow the redirect to /v8/management/oauth/callback and verify SIWC bind succeeds.
+	cbResp, errFollow := http.Get(locRaw)
+	if errFollow != nil {
+		t.Fatalf("follow SIWC redirect %q: %v", locRaw, errFollow)
+	}
+	defer func() {
+		if errClose := cbResp.Body.Close(); errClose != nil {
+			t.Errorf("close SIWC callback response body: %v", errClose)
+		}
+	}()
+	if cbResp.StatusCode != http.StatusOK {
+		t.Fatalf("v8 callback status = %d, want 200", cbResp.StatusCode)
+	}
+	waitSIWCExchange(t, flow)
+	if status := performOAuthStatusRequest(t, f.router, siwcState); status.Status != "ok" {
+		t.Fatalf("SIWC status after forwarded callback = %#v, want ok", status)
+	}
+	gotAuth, okGot := f.manager.GetByID(f.auth.ID)
+	if !okGot || gotAuth == nil || gotAuth.Metadata["use_siwc"] != true {
+		t.Fatalf("SIWC binding was not persisted after forwarded callback")
+	}
+
+	// 2. Duplicate/completed SIWC callback must still route to /v8/management/oauth/callback, not /codex/callback.
+	dupResp, errGetDup := noRedirectClient.Get(forwarderBase + "?" + siwcQuery.Encode())
+	if errGetDup != nil {
+		t.Fatalf("GET forwarder with completed SIWC state: %v", errGetDup)
+	}
+	defer func() {
+		if errClose := dupResp.Body.Close(); errClose != nil {
+			t.Errorf("close duplicate forwarder response body: %v", errClose)
+		}
+	}()
+	if dupResp.StatusCode != http.StatusFound {
+		t.Fatalf("duplicate SIWC forwarder status = %d, want 302", dupResp.StatusCode)
+	}
+	dupLoc, errParseDup := url.Parse(dupResp.Header.Get("Location"))
+	if errParseDup != nil {
+		t.Fatalf("parse duplicate Location: %v", errParseDup)
+	}
+	if dupLoc.Scheme != "http" || dupLoc.Host != expectedHost || dupLoc.Path != "/v8/management/oauth/callback" {
+		t.Fatalf("duplicate SIWC forwarder Location = %q, want /v8/management/oauth/callback", dupResp.Header.Get("Location"))
+	}
+	dupFollowResp, errFollowDup := http.Get(dupResp.Header.Get("Location"))
+	if errFollowDup != nil {
+		t.Fatalf("follow duplicate SIWC redirect: %v", errFollowDup)
+	}
+	defer func() {
+		if errClose := dupFollowResp.Body.Close(); errClose != nil {
+			t.Errorf("close duplicate callback response body: %v", errClose)
+		}
+	}()
+	if dupFollowResp.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate SIWC callback status = %d, want 409", dupFollowResp.StatusCode)
+	}
+
+	// 3. SIWC error callback must also route to /v8/management/oauth/callback and fail the SIWC session.
+	errSIWCState, _ := f.start(t)
+	errSIWCQuery := url.Values{
+		"error":             {"access_denied"},
+		"error_description": {"User denied"},
+		"state":             {errSIWCState},
+	}
+	errSIWCResp, errGetSIWCErr := noRedirectClient.Get(forwarderBase + "?" + errSIWCQuery.Encode())
+	if errGetSIWCErr != nil {
+		t.Fatalf("GET forwarder with SIWC error state: %v", errGetSIWCErr)
+	}
+	defer func() {
+		if errClose := errSIWCResp.Body.Close(); errClose != nil {
+			t.Errorf("close SIWC error forwarder response body: %v", errClose)
+		}
+	}()
+	if errSIWCResp.StatusCode != http.StatusFound {
+		t.Fatalf("SIWC error forwarder status = %d, want 302", errSIWCResp.StatusCode)
+	}
+	errSIWCLoc, errParseSIWCErr := url.Parse(errSIWCResp.Header.Get("Location"))
+	if errParseSIWCErr != nil {
+		t.Fatalf("parse SIWC error Location: %v", errParseSIWCErr)
+	}
+	if errSIWCLoc.Scheme != "http" || errSIWCLoc.Host != expectedHost || errSIWCLoc.Path != "/v8/management/oauth/callback" {
+		t.Fatalf("SIWC error forwarder Location = %q, want http://%s/v8/management/oauth/callback", errSIWCResp.Header.Get("Location"), expectedHost)
+	}
+	errFollowResp, errFollowSIWCErr := http.Get(errSIWCResp.Header.Get("Location"))
+	if errFollowSIWCErr != nil {
+		t.Fatalf("follow SIWC error redirect: %v", errFollowSIWCErr)
+	}
+	defer func() {
+		if errClose := errFollowResp.Body.Close(); errClose != nil {
+			t.Errorf("close SIWC error callback response body: %v", errClose)
+		}
+	}()
+	if errFollowResp.StatusCode != http.StatusOK {
+		t.Fatalf("SIWC error callback status = %d, want 200", errFollowResp.StatusCode)
+	}
+	if errStatus := performOAuthStatusRequest(t, f.router, errSIWCState); errStatus.Status != "error" {
+		t.Fatalf("SIWC status after forwarded error = %#v, want error", errStatus)
+	}
+
+	// 4. Regular Codex WebUI OAuth state, foreign-handler SIWC state, and unknown/empty state must redirect to /codex/callback.
+	foreignState := "foreign-siwc-state"
+	foreignCtx, foreignCancel := context.WithCancel(context.Background())
+	t.Cleanup(foreignCancel)
+	if !f.store.registerSIWC(foreignState, &siwcBindSession{owner: &Handler{}, manager: f.manager, targetID: "foreign.json", ctx: foreignCtx, cancel: foreignCancel}) {
+		t.Fatal("register foreign SIWC session failed")
+	}
+	for _, tc := range []struct {
+		name  string
+		query url.Values
+	}{
+		{name: "regular_codex_state", query: url.Values{"code": {"codex-code"}, "state": {codexStart.State}}},
+		{name: "foreign_handler_siwc_state", query: url.Values{"code": {"issued-code"}, "state": {foreignState}, "client_id": {"oaiapp_issued"}}},
+		{name: "unknown_state", query: url.Values{"code": {"codex-code"}, "state": {"unknown-state"}}},
+		{name: "empty_state", query: url.Values{"code": {"codex-code"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, errGet := noRedirectClient.Get(forwarderBase + "?" + tc.query.Encode())
+			if errGet != nil {
+				t.Fatalf("GET forwarder (%s): %v", tc.name, errGet)
+			}
+			defer func() {
+				if errClose := resp.Body.Close(); errClose != nil {
+					t.Errorf("close forwarder response body (%s): %v", tc.name, errClose)
+				}
+			}()
+			if resp.StatusCode != http.StatusFound {
+				t.Fatalf("forwarder (%s) status = %d, want 302", tc.name, resp.StatusCode)
+			}
+			gotLoc, errParse := url.Parse(resp.Header.Get("Location"))
+			if errParse != nil {
+				t.Fatalf("parse Location (%s): %v", tc.name, errParse)
+			}
+			if gotLoc.Scheme != "http" || gotLoc.Host != expectedHost || gotLoc.Path != "/codex/callback" {
+				t.Fatalf("forwarder (%s) Location = %q, want http://%s/codex/callback", tc.name, resp.Header.Get("Location"), expectedHost)
 			}
 		})
 	}

@@ -3,7 +3,6 @@ package pluginhost
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -112,6 +112,10 @@ func authIDForPath(path, authDir string) string {
 			}
 			if rel, errRel := filepath.Rel(cleanDir, cleanPath); isRelativeWithinAuthDir(rel, errRel) {
 				id = rel
+			} else if evalDir, evalPath := evalAuthPathSymlinks(cleanDir), evalAuthPathSymlinks(cleanPath); evalDir != "" && evalPath != "" {
+				if relEval, errRelEval := filepath.Rel(evalDir, evalPath); isRelativeWithinAuthDir(relEval, errRelEval) {
+					id = relEval
+				}
 			}
 		}
 	}
@@ -120,6 +124,20 @@ func authIDForPath(path, authDir string) string {
 		id = strings.ToLower(id)
 	}
 	return id
+}
+
+func evalAuthPathSymlinks(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	if real, errEval := filepath.EvalSymlinks(path); errEval == nil && strings.TrimSpace(real) != "" {
+		return filepath.Clean(real)
+	}
+	if parent, errParent := filepath.EvalSymlinks(filepath.Dir(path)); errParent == nil && strings.TrimSpace(parent) != "" {
+		return filepath.Clean(filepath.Join(parent, filepath.Base(path)))
+	}
+	return filepath.Clean(path)
 }
 
 func isRelativeWithinAuthDir(rel string, errRel error) bool {
@@ -528,6 +546,28 @@ func extractRawJSONOAuthProviderHint(raw []byte) string {
 	return ""
 }
 
+type parseDefaultAuthDirContextKey struct{}
+
+// ParseAuthsWithDefaultAuthDir parses plugin auth records while using defaultAuthDir
+// as the fallback base directory when a plugin omits AuthData.ID, without altering req.Host.
+func (h *Host) ParseAuthsWithDefaultAuthDir(ctx context.Context, req pluginapi.AuthParseRequest, defaultAuthDir string) ([]*coreauth.Auth, bool, error) {
+	if trimmed := strings.TrimSpace(defaultAuthDir); trimmed != "" {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		ctx = context.WithValue(ctx, parseDefaultAuthDirContextKey{}, trimmed)
+	}
+	return h.ParseAuths(ctx, req)
+}
+
+func parseDefaultAuthDirFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	value, _ := ctx.Value(parseDefaultAuthDirContextKey{}).(string)
+	return strings.TrimSpace(value)
+}
+
 func (h *Host) ParseAuths(ctx context.Context, req pluginapi.AuthParseRequest) ([]*coreauth.Auth, bool, error) {
 	if h == nil {
 		return nil, false, nil
@@ -613,9 +653,11 @@ func (h *Host) callSingleProviderParseAuths(ctx context.Context, record capabili
 		}
 	}()
 	portalIdentifier := h.resolveParsePortalIdentifier(record.id, provider, req.Provider, req.RawJSON, primaryIdentifier)
+	explicitReqAuthDir := strings.TrimSpace(req.Host.AuthDir)
 	if req.Host.AuthDir == "" {
 		req.Host = h.hostConfigSummary()
 	}
+	fallbackAuthDir := firstNonEmpty(explicitReqAuthDir, parseDefaultAuthDirFromContext(ctx), req.Host.AuthDir, h.hostConfigSummary().AuthDir)
 	req.Provider = normalizeProviderID(req.Provider)
 	if req.Provider == "" {
 		req.Provider = portalIdentifier
@@ -646,7 +688,7 @@ func (h *Host) callSingleProviderParseAuths(ctx context.Context, record capabili
 		if explicitHint != "" || multiEntry || normalizeProviderID(data.Provider) != effectivePortal {
 			stampAuthDataOAuthProvider(&data, effectivePortal)
 		}
-		parsed := h.AuthDataToCoreAuth(data, req.Path, req.FileName)
+		parsed := pluginAuthDataToCoreAuth(data, req.Path, req.FileName, fallbackAuthDir)
 		if parsed == nil {
 			return nil, true, fmt.Errorf("auth provider %s returned invalid auth data", record.id)
 		}
@@ -720,7 +762,24 @@ func pluginAuthParseResponseAuths(resp pluginapi.AuthParseResponse) []pluginapi.
 	if len(resp.Auths) > 0 {
 		return append([]pluginapi.AuthData(nil), resp.Auths...)
 	}
+	if !hasPluginAuthData(resp.Auth) {
+		return nil
+	}
 	return []pluginapi.AuthData{resp.Auth}
+}
+
+func hasPluginAuthData(data pluginapi.AuthData) bool {
+	return strings.TrimSpace(data.Provider) != "" ||
+		strings.TrimSpace(data.ID) != "" ||
+		strings.TrimSpace(data.FileName) != "" ||
+		strings.TrimSpace(data.Label) != "" ||
+		strings.TrimSpace(data.Prefix) != "" ||
+		strings.TrimSpace(data.ProxyURL) != "" ||
+		data.Disabled ||
+		len(bytes.TrimSpace(data.StorageJSON)) > 0 ||
+		len(data.Metadata) > 0 ||
+		len(data.Attributes) > 0 ||
+		!data.NextRefreshAfter.IsZero()
 }
 
 type oauthProxyURLContextKey struct{}
@@ -1147,15 +1206,32 @@ func (s *pluginTokenStorage) SetMetadata(meta map[string]any) {
 	if s == nil {
 		return
 	}
-	if _, hadPriority := s.meta["priority"]; hadPriority {
-		if _, hasPriority := meta["priority"]; !hasPriority {
-			var raw map[string]any
-			if errUnmarshal := json.Unmarshal(s.rawJSON, &raw); errUnmarshal == nil {
-				delete(raw, "priority")
-				if cleaned, errMarshal := json.Marshal(raw); errMarshal == nil {
-					s.rawJSON = cleaned
+	var raw map[string]any
+	rawChanged := false
+	ensureRaw := func() bool {
+		if raw != nil {
+			return true
+		}
+		if errUnmarshal := json.Unmarshal(s.rawJSON, &raw); errUnmarshal != nil || raw == nil {
+			return false
+		}
+		return true
+	}
+	for _, key := range []string{"priority", coreauth.AttributeAuthKind} {
+		if _, hasNow := meta[key]; !hasNow {
+			if _, hadBefore := s.meta[key]; hadBefore || key == coreauth.AttributeAuthKind {
+				if ensureRaw() {
+					if _, inRaw := raw[key]; inRaw {
+						delete(raw, key)
+						rawChanged = true
+					}
 				}
 			}
+		}
+	}
+	if rawChanged {
+		if cleaned, errMarshal := json.Marshal(raw); errMarshal == nil {
+			s.rawJSON = cleaned
 		}
 	}
 	s.meta = cloneAnyMap(meta)
@@ -1284,10 +1360,37 @@ func pluginAuthDataToCoreAuth(data pluginapi.AuthData, path, fileName string, au
 	if provider != "" {
 		metadata["type"] = provider
 	}
+	if len(data.StorageJSON) > 0 {
+		existingKind, _ := metadata[coreauth.AttributeAuthKind].(string)
+		if strings.TrimSpace(existingKind) == "" {
+			if res := ojson.GetBytes(data.StorageJSON, coreauth.AttributeAuthKind); res.Type == ojson.String {
+				if storageKind := strings.TrimSpace(res.Str); storageKind != "" {
+					metadata[coreauth.AttributeAuthKind] = storageKind
+				}
+			}
+		}
+		if _, hasSIWC := metadata["use_siwc"]; !hasSIWC {
+			if res := ojson.GetBytes(data.StorageJSON, "use_siwc"); res.Exists() {
+				switch res.Type {
+				case ojson.True:
+					metadata["use_siwc"] = true
+				case ojson.False:
+					metadata["use_siwc"] = false
+				case ojson.Number:
+					metadata["use_siwc"] = res.Num
+				case ojson.String:
+					if trimmed := strings.TrimSpace(res.Str); trimmed != "" {
+						metadata["use_siwc"] = trimmed
+					}
+				}
+			}
+		}
+	}
 	attributes := cloneStringMap(data.Attributes)
 	if attributes == nil {
 		attributes = make(map[string]string)
 	}
+	attributes[coreauth.AttributePluginOwned] = "true"
 	if hint := authDataPortalHint(&data); hint != "" {
 		metadata["oauth_provider"] = hint
 		attributes["oauth_provider"] = hint
@@ -1326,7 +1429,7 @@ func pluginAuthDataToCoreAuth(data pluginapi.AuthData, path, fileName string, au
 		ProxyURL:         strings.TrimSpace(data.ProxyURL),
 		Disabled:         data.Disabled,
 		Status:           status,
-		Storage:          &pluginTokenStorage{provider: provider, rawJSON: bytes.Clone(data.StorageJSON), meta: metadata},
+		Storage:          &pluginTokenStorage{provider: provider, rawJSON: bytes.Clone(data.StorageJSON), meta: cloneAnyMap(metadata)},
 		Metadata:         metadata,
 		Attributes:       attributes,
 		CreatedAt:        now,

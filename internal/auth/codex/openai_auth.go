@@ -6,19 +6,20 @@ package codex
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
-	"golang.org/x/sync/singleflight"
 )
 
 // OAuth configuration constants for OpenAI Codex
@@ -39,7 +40,13 @@ type CodexAuth struct {
 	refreshJournal    RefreshJournal
 }
 
-var codexRefreshGroup singleflight.Group
+var codexRefreshGroup sync.Map // refresh token -> *outerRefreshCall
+
+type outerRefreshCall struct {
+	done   chan struct{}
+	tokens *CodexTokenData
+	err    error
+}
 
 // NewCodexAuth creates a new CodexAuth service instance.
 // It initializes an HTTP client with proxy settings from the provided configuration.
@@ -209,21 +216,30 @@ func (o *CodexAuth) RefreshTokens(ctx context.Context, refreshToken string) (*Co
 		ctx = context.Background()
 	}
 
-	result, err, _ := codexRefreshGroup.Do(refreshToken, func() (interface{}, error) {
-		refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), codexRefreshTimeout)
-		defer cancelRefresh()
-		return journalRefresh(refreshCtx, o.journal(ctx), ClientID, refreshToken, func() (*CodexTokenData, error) {
+	call := &outerRefreshCall{done: make(chan struct{})}
+	active, joined := codexRefreshGroup.LoadOrStore(refreshToken, call)
+	if joined {
+		other := active.(*outerRefreshCall)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-other.done:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return other.tokens, other.err
+		}
+	}
+	defer func() { close(call.done); codexRefreshGroup.Delete(refreshToken) }()
+	refreshCtx, cancelRefresh := context.WithTimeout(context.WithoutCancel(ctx), codexRefreshTimeout)
+	defer cancelRefresh()
+	call.err = codexRefreshReadiness(refreshCtx, "Codex")
+	if call.err == nil {
+		call.tokens, call.err = journalRefresh(refreshCtx, o.journal(ctx), ClientID, refreshToken, func() (*CodexTokenData, error) {
 			return o.refreshTokensSingleFlight(refreshCtx, refreshToken)
 		}, decodeRefreshReceipt)
-	})
-	if err != nil {
-		return nil, err
 	}
-	tokenData, ok := result.(*CodexTokenData)
-	if !ok || tokenData == nil {
-		return nil, fmt.Errorf("token refresh failed: invalid single-flight result")
-	}
-	return tokenData, nil
+	return call.tokens, call.err
 }
 
 func (o *CodexAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken string) (*CodexTokenData, error) {
@@ -236,7 +252,7 @@ func (o *CodexAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken 
 
 	req, errReq := http.NewRequestWithContext(ctx, "POST", TokenURL, strings.NewReader(data.Encode()))
 	if errReq != nil {
-		return nil, &RefreshOutcomeUnknownError{Stage: "request-create", Cause: errReq}
+		return nil, &RefreshPreSendError{Stage: "request-create", Cause: errReq}
 	}
 
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -244,7 +260,7 @@ func (o *CodexAuth) refreshTokensSingleFlight(ctx context.Context, refreshToken 
 
 	resp, errDo := o.doRefreshRequest(req)
 	if errDo != nil {
-		return nil, &RefreshOutcomeUnknownError{Stage: "transport", Cause: errDo}
+		return nil, errDo
 	}
 	defer func() {
 		if errClose := resp.Body.Close(); errClose != nil {
@@ -336,6 +352,9 @@ func (o *CodexAuth) CreateTokenStorage(bundle *CodexAuthBundle) *CodexTokenStora
 // It attempts to refresh the tokens up to a specified maximum number of retries,
 // with an exponential backoff strategy to handle transient network errors.
 func (o *CodexAuth) RefreshTokensWithRetry(ctx context.Context, refreshToken string, maxRetries int) (*CodexTokenData, error) {
+	if maxRetries <= 0 {
+		maxRetries = 1
+	}
 	var lastErr error
 
 	for attempt := 0; attempt < maxRetries; attempt++ {
@@ -352,6 +371,9 @@ func (o *CodexAuth) RefreshTokensWithRetry(ctx context.Context, refreshToken str
 		if err == nil {
 			return tokenData, nil
 		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, ErrSIWCRefreshDeferred) {
+			return nil, err
+		}
 		if isNonRetryableRefreshErr(err) {
 			log.Warnf("Token refresh attempt %d failed with non-retryable error: %v", attempt+1, err)
 			return nil, err
@@ -365,7 +387,7 @@ func (o *CodexAuth) RefreshTokensWithRetry(ctx context.Context, refreshToken str
 }
 
 func isNonRetryableRefreshErr(err error) bool {
-	if err == nil {
+	if err == nil || IsRefreshPreSendError(err) {
 		return false
 	}
 	if IsRefreshOutcomeUnknown(err) {
@@ -409,3 +431,6 @@ func (o *CodexAuth) UpdateTokenStorage(storage *CodexTokenStorage, tokenData *Co
 	}
 	storage.PlanType = planType
 }
+
+// SetHTTPClient supplies the host credential transport for grant exchanges.
+func (o *CodexAuth) SetHTTPClient(client *http.Client) { o.httpClient = client }
