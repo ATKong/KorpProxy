@@ -59,3 +59,28 @@ func TestClaudeDisableableThinkingStaysDisabled(t *testing.T) {
 		t.Fatalf("thinking.type = %q, want disabled: %s", got, out)
 	}
 }
+
+// Opus 5.6 and Sonnet 5.6 cannot disable thinking either (Sonnet 5.6 rejects
+// between_tools), so disable requests must map to adaptive low effort.
+func TestClaude56DisableMapsToLowestEffort(t *testing.T) {
+	reg := registry.GetGlobalRegistry()
+	clientID := "test-claude-56-always-on-thinking"
+	reg.RegisterClient(clientID, "claude", registry.GetClaudeModels())
+	t.Cleanup(func() { reg.UnregisterClient(clientID) })
+
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		t.Run(model, func(t *testing.T) {
+			body := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"disabled"}}`)
+			out, err := thinking.ApplyThinking(body, model, "claude", "claude", "claude")
+			if err != nil {
+				t.Fatalf("ApplyThinking returned error: %v", err)
+			}
+			if got := ojson.GetBytes(out, "thinking.type").String(); got != "adaptive" {
+				t.Fatalf("thinking.type = %q, want adaptive: %s", got, out)
+			}
+			if got := ojson.GetBytes(out, "output_config.effort").String(); got != "low" {
+				t.Fatalf("output_config.effort = %q, want low: %s", got, out)
+			}
+		})
+	}
+}

@@ -2777,6 +2777,10 @@ func reconcileClaudeCodeFableModelAfterPayloadDoc(
 			wantFallback = "claude-opus-5"
 		case isClaudeOpus55Model(currentModel):
 			wantFallback = "claude-opus-4-8"
+		case isClaudeOpus56Model(currentModel):
+			wantFallback = "claude-opus-5-5"
+		case isClaudeSonnet56Model(currentModel):
+			wantFallback = "claude-sonnet-5-5"
 		}
 		if doc.Get("fallbacks.0.model").String() != wantFallback {
 			if doc.Delete("fallbacks") == nil {
@@ -3853,6 +3857,10 @@ func applyCloakingInternalDoc(
 		model := strings.ToLower(strings.TrimSpace(doc.Get("model").String()))
 		if isClaudeOpus55Model(model) {
 			_ = doc.SetRawBytes("fallbacks", []byte(`[{"model":"claude-opus-4-8"}]`))
+		} else if isClaudeOpus56Model(model) {
+			_ = doc.SetRawBytes("fallbacks", []byte(`[{"model":"claude-opus-5-5"}]`))
+		} else if isClaudeSonnet56Model(model) {
+			_ = doc.SetRawBytes("fallbacks", []byte(`[{"model":"claude-sonnet-5-5"}]`))
 		} else if isClaudeFable51Model(model) {
 			_ = doc.SetRawBytes("fallbacks", []byte(`[{"model":"claude-opus-5"}]`))
 		}

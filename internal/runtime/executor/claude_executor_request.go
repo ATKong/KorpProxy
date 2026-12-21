@@ -334,9 +334,22 @@ func isClaudeSonnet55Model(model string) bool {
 	return model == "claude-sonnet-5-5" || strings.HasPrefix(model, "claude-sonnet-5-5-") || strings.HasPrefix(model, "claude-sonnet-5-5[")
 }
 
+// isClaudeOpus56Model and isClaudeSonnet56Model share Opus 5.5's thinking and
+// tool-choice contract: adaptive thinking only, no between_tools, and
+// tool_choice limited to auto or none.
+func isClaudeOpus56Model(model string) bool {
+	model = claudeCanonicalModel(model)
+	return model == "claude-opus-5-6" || strings.HasPrefix(model, "claude-opus-5-6[")
+}
+
+func isClaudeSonnet56Model(model string) bool {
+	model = claudeCanonicalModel(model)
+	return model == "claude-sonnet-5-6" || strings.HasPrefix(model, "claude-sonnet-5-6-") || strings.HasPrefix(model, "claude-sonnet-5-6[")
+}
+
 func isClaudeSonnet5Model(model string) bool {
 	model = claudeCanonicalModel(model)
-	if isClaudeSonnet55Model(model) {
+	if isClaudeSonnet55Model(model) || isClaudeSonnet56Model(model) {
 		return false
 	}
 	return model == "claude-sonnet-5" || strings.HasPrefix(model, "claude-sonnet-5-") || strings.HasPrefix(model, "claude-sonnet-5[")
@@ -370,7 +383,8 @@ func isClaudeFable51OnlyModel(model string) bool {
 // prefix fails binding validation unless the request opts into dropping them.
 // See https://platform.claude.com/docs/en/build-with-claude/preserved-thinking
 func isClaudePreservedThinkingModel(model string) bool {
-	return isClaudeOpus55Model(model) || isClaudeSonnet55Model(model) || isClaudeHaiku55Model(model) || isClaudeFable51OnlyModel(model) || isClaudeFable52Model(model)
+	return isClaudeOpus55Model(model) || isClaudeSonnet55Model(model) || isClaudeHaiku55Model(model) || isClaudeFable51OnlyModel(model) || isClaudeFable52Model(model) ||
+		isClaudeOpus56Model(model) || isClaudeSonnet56Model(model)
 }
 
 // claudeThinkingTypeAcceptsBlockBinding reports whether the body's thinking
@@ -470,7 +484,8 @@ func applyClaudePreservedThinkingBindingDoc(doc *ojson.Doc) bool {
 // Claude Code 2.1.351 added Fable 5.2 and Haiku 5.5.
 func claudeModelUsesProgressDisplay(model string) bool {
 	return isClaudeOpus55Model(model) || isClaudeFable51Model(model) || isClaudeFable52Model(model) ||
-		isClaudeSonnet5Model(model) || isClaudeSonnet55Model(model) || isClaudeHaiku55Model(model)
+		isClaudeSonnet5Model(model) || isClaudeSonnet55Model(model) || isClaudeHaiku55Model(model) ||
+		isClaudeOpus56Model(model) || isClaudeSonnet56Model(model)
 }
 
 func isClaudeFable52Model(model string) bool {
@@ -517,7 +532,9 @@ func claudeModelHasPerTurnEffort(model string) bool {
 		strings.HasPrefix(claudeCanonicalModel(model), "claude-fable-5-1") ||
 		isClaudeFable52Model(model) ||
 		isClaudeSonnet55Model(model) ||
-		isClaudeHaiku55Model(model)
+		isClaudeHaiku55Model(model) ||
+		isClaudeOpus56Model(model) ||
+		isClaudeSonnet56Model(model)
 }
 
 // claudeModelHasPerTurnTiming reports models whose catalog lists per_turn_timing.
